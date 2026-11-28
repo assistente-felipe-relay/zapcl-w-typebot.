@@ -2,14 +2,17 @@
 // WhatsApp Meta Cloud API + ZapClaw + Typebot
 // Relay V3 | Node.js 20+
 
+import { RelayState, acquireWriter, atomicWrite } from './relay-state.mjs';
 import { interpretMedia } from './media.mjs';
 import { isPublicText, supportFields, typebotControls } from './controls.mjs';
-import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { resolve } from 'node:path';
 import { createServer } from 'node:http';
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 
 const env = process.env;
+const bootId = randomUUID();
 const PORT = Number(env.PORT || 10000);
 
 const PROVIDER = env.WHATSAPP_PROVIDER || 'meta';
@@ -37,6 +40,12 @@ const ffmpeg = process.env.OPENAI_API_KEY && spawnSync(env.FFMPEG_PATH || 'ffmpe
 const PAUSE_MS = bounded(env.HUMAN_PAUSE_MS, 3600000, 1000, 7 * DAY);
 const pauseFile = env.PAUSE_STATE_PATH;
 const pauseSecret = env.CONVERSATION_ADMIN_TOKEN || env.META_APP_SECRET || env.INSTAGRAM_APP_SECRET || env.ZAPCLAW_SECRET;
+const queueStatePath = env.RELAY_STATE_PATH;
+const sessionStatePath = env.SESSION_STATE_PATH;
+const durableSessions = !!(queueStatePath || sessionStatePath);
+const statePaths = [queueStatePath, sessionStatePath, pauseFile].filter(Boolean).map(path => resolve(path));
+if (new Set(statePaths).size !== statePaths.length) throw new Error('relay_state_paths_must_be_distinct');
+if (sessionStatePath && !pauseSecret) throw new Error('session_storage_requires_secret');
 if (pauseFile && !pauseSecret) throw new Error('pause_state_requires_secret');
 const pauses = new Map();
 let pauseStorageHealthy = true;
@@ -61,7 +70,7 @@ function bounded(value, fallback, min, max) {
 }
 
 function log(event, fields = {}) {
-  console.log(JSON.stringify({ event, ...fields }));
+  console.log(JSON.stringify({ event, bootId, ...fields }));
 }
 
 const API = env.ZAPCLAW_API_BASE || 'https://api.zapclaw.app/api/v1';
@@ -96,22 +105,47 @@ const destinations = {
 const notificationPhones = [...Object.values(destinations), CLINIC_PHONE, PERSONAL_PHONE, HANDOFF_TEST_TO,
   digits(env.HANDOFF_ALTERNATE_PHONE)].filter(Boolean);
 
-const sessions = new Map();
-const sessionStatePath = env.SESSION_STATE_PATH;
-let sessionStorageHealthy = false;
-if (sessionStatePath && (!pauseSecret || sessionStatePath === pauseFile)) {
-  throw new Error('session_storage_requires_distinct_path_and_secret');
+let writer;
+let relayState;
+try {
+  if (queueStatePath) writer = await acquireWriter(queueStatePath);
+  relayState = new RelayState(queueStatePath, pauseSecret);
+} catch (error) {
+  writer?.close();
+  throw error;
 }
-if (sessionStatePath) {
-  try {
-    const entries = JSON.parse(readFileSync(sessionStatePath, 'utf8'));
-    for (const [key, id] of entries) {
-      if (/^[a-f0-9]{64}$/.test(key) && typeof id === 'string' && id) sessions.set(key, { id, choices: [] });
+const sessions = new Map();
+let sessionStorageHealthy = false;
+if (relayState.sessions) {
+  for (const [key, session] of relayState.sessions) sessions.set(key, session);
+  sessionStorageHealthy = true;
+} else {
+  if (sessionStatePath) {
+    try {
+      const entries = JSON.parse(readFileSync(sessionStatePath, 'utf8'));
+      for (const [key, id] of entries) {
+        if (/^[a-f0-9]{64}$/.test(key) && typeof id === 'string' && id) sessions.set(key, { id, choices: [] });
+      }
+      sessionStorageHealthy = true;
+    } catch (error) {
+      if (error.code === 'ENOENT') {
+        if (!queueStatePath) saveSessions();
+      } else if (queueStatePath) {
+        writer.close();
+        throw new Error('legacy_session_storage_unreadable', { cause: error });
+      } else {
+        log('session_storage_unreadable');
+      }
     }
-    sessionStorageHealthy = true;
-  } catch (error) {
-    if (error.code === 'ENOENT') saveSessions();
-    else log('session_storage_unreadable');
+  }
+  if (queueStatePath) {
+    try {
+      relayState.initializeSessions(sessions);
+      sessionStorageHealthy = true;
+    } catch (error) {
+      writer.close();
+      throw error;
+    }
   }
 }
 const pending = new Map();
@@ -318,10 +352,8 @@ function pauseKey(key) {
 function saveSessions() {
   if (!sessionStatePath) return;
   try {
-    const temp = sessionStatePath + '.new';
     const values = [...sessions].map(([key, session]) => [key, session.id]);
-    writeFileSync(temp, JSON.stringify(values), { mode: 0o600 });
-    renameSync(temp, sessionStatePath);
+    atomicWrite(sessionStatePath, JSON.stringify(values));
     sessionStorageHealthy = true;
   } catch {
     sessionStorageHealthy = false;
@@ -333,16 +365,26 @@ function setSession(key, value) {
   const previous = sessions.get(key);
   if (value) sessions.set(key, value);
   else sessions.delete(key);
-  if (previous?.id !== value?.id || !sessionStorageHealthy) saveSessions();
+  if (queueStatePath) {
+    const stored = relayState.sessions.get(key);
+    if (stored?.id === value?.id && JSON.stringify(stored?.choices) === JSON.stringify(value?.choices)) return;
+    try {
+      relayState.setSession(key, value);
+      sessionStorageHealthy = true;
+    } catch {
+      sessionStorageHealthy = false;
+      log('session_storage_error');
+    }
+  } else if (previous?.id !== value?.id || !sessionStorageHealthy) {
+    saveSessions();
+  }
 }
 
 function savePauses() {
   if (!pauseFile) return true;
   try {
-    const temp = pauseFile + '.new';
     const values = [...pauses].map(([key, until]) => [key, until === Infinity ? 0 : until]);
-    writeFileSync(temp, JSON.stringify(values), { mode: 0o600 });
-    renameSync(temp, pauseFile);
+    atomicWrite(pauseFile, JSON.stringify(values));
     pauseStorageHealthy = true;
   } catch {
     pauseStorageHealthy = false;
@@ -370,6 +412,11 @@ function pause(key, duration = PAUSE_MS) {
   if (queued) {
     clearTimeout(queued.timer);
     pending.delete(key);
+    try {
+      relayState.consume(queued.items.map(eventId));
+    } catch {
+      log('queue_storage_error', { operation: 'pause' });
+    }
     for (const event of queued.items) {
       log('message_ignored', { channel: event.channel, correlation: idempotencyKey(event.data.message_id), reason: 'paused' });
     }
@@ -411,6 +458,8 @@ function sendInstagram(to, text, key) {
   return send.finally(() => instagramSends.delete(key));
 }
 
+const preparedMedia = new WeakMap();
+
 async function collectBatch(items, context, canSend) {
   const blocks = [];
   let failedMedia = false;
@@ -421,18 +470,23 @@ async function collectBatch(items, context, canSend) {
     if (text) blocks.push(text);
     for (const media of data.media || []) {
       if (!canSend()) return { blocks, failedMedia, hasAudio };
-      const start = Date.now();
-      log('media_started', { ...context, type: media.type });
-      try {
-        const detail = await interpretMedia(media, WA_GRAPH, META_ACCESS_TOKEN);
-        blocks.push((media.type === 'audio' ? '[Transcrição de áudio]\n' : '[Descrição de imagem]\n') + detail);
-        hasAudio ||= media.type === 'audio';
-        log('media_completed', { ...context, type: media.type, latencyMs: Date.now() - start });
-      } catch {
-        failedMedia = true;
-        blocks.push(media.type === 'audio' ? '[Falha ao transcrever áudio]' : '[Falha ao interpretar imagem]');
-        log('media_failed', { ...context, type: media.type, latencyMs: Date.now() - start });
+      let prepared = preparedMedia.get(media);
+      if (!prepared) {
+        const start = Date.now();
+        log('media_started', { ...context, type: media.type });
+        try {
+          const detail = await interpretMedia(media, WA_GRAPH, META_ACCESS_TOKEN);
+          prepared = { text: (media.type === 'audio' ? '[Transcrição de áudio]\n' : '[Descrição de imagem]\n') + detail };
+          log('media_completed', { ...context, type: media.type, latencyMs: Date.now() - start });
+        } catch {
+          prepared = { text: media.type === 'audio' ? '[Falha ao transcrever áudio]' : '[Falha ao interpretar imagem]', failed: true };
+          log('media_failed', { ...context, type: media.type, latencyMs: Date.now() - start });
+        }
+        preparedMedia.set(media, prepared);
       }
+      blocks.push(prepared.text);
+      failedMedia ||= !!prepared.failed;
+      hasAudio ||= !prepared.failed && media.type === 'audio';
     }
   }
   return { blocks, failedMedia, hasAudio };
@@ -449,6 +503,16 @@ const handoffPromise = /\b(?:vou|vamos|iremos|irei|fico de|posso|deixe que eu)\s
 
 function makesActionClaim(text) {
   return completedAction.test(text) || actionStatus.test(text) || standAloneConfirmation.test(text);
+}
+
+function withHistory(text, history, label) {
+  if (!history.length) return text;
+  const context = history.map(turn => ({
+    cliente: turn.text,
+    ...(turn.reply ? { assistente: turn.reply } : {}),
+    ...(turn.superseded ? { respostaAnteriorEnviada: false } : {}),
+  }));
+  return label + '\n' + JSON.stringify(context) + '\n\nMensagem atual:\n' + text;
 }
 
 function independentPublicText(text, filterPromises = false) {
@@ -489,16 +553,37 @@ async function processConversation(key, items, active) {
   let planReason;
   let handoffResult;
   let sent = 0;
+  let replayed = [];
+  const stale = () => !!pending.get(key)?.items.length;
+  function noteSuperseded() {
+    try {
+      relayState.markSuperseded(sessionKey, context.correlation);
+    } catch {
+      log('queue_storage_error', { ...context, operation: 'record_superseded' });
+    }
+  }
   async function sendPublic(messages) {
     if (SEND_DELAY_MS && messages.length) await new Promise(resolve => setTimeout(resolve, SEND_DELAY_MS));
-    for (const [index, message] of messages.entries()) {
-      if (blocked()) return blocked();
-      const result = channel === 'instagram'
-        ? await sendInstagram(to, message, key)
-        : await sendText(from, to, formatWhatsapp(message), context.correlation + '/' + index);
-      log('reply_result', { ...context, accepted: result.ok, index, delivery: result.delivery, status: result.status });
-      if (!result.ok) return 'send_failed';
-      sent++;
+    if (blocked()) return blocked();
+    if (stale()) {
+      noteSuperseded();
+      return 'superseded';
+    }
+    const parts = messages.map(message => channel === 'whatsapp' ? formatWhatsapp(message) : message.trim());
+    const formatted = [...new Set(parts.filter(Boolean))].join('\n\n');
+    const limit = channel === 'instagram' ? 1000 : 4096;
+    const text = formatted.length <= limit ? formatted : formatted.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/u, '') + '…';
+    if (!text) return 'empty_public_reply';
+    const result = channel === 'instagram'
+      ? await sendInstagram(to, text, key)
+      : await sendText(from, to, text, context.correlation + '/0');
+    log('reply_result', { ...context, accepted: result.ok, index: 0, delivery: result.delivery, status: result.status });
+    if (!result.ok) return 'send_failed';
+    sent = 1;
+    try {
+      relayState.recordReply(sessionKey, context.correlation, text);
+    } catch {
+      log('queue_storage_error', { ...context, operation: 'record_reply' });
     }
   }
 
@@ -507,9 +592,20 @@ async function processConversation(key, items, active) {
     if (blocked()) return finish(blocked());
     const allText = blocks.join('\n');
     if (!allText) return finish('empty_input');
+    if (stale()) {
+      pending.get(key).items.unshift(...items);
+      active.requeued = true;
+      return finish('merged_with_newer_batch');
+    }
+    const history = relayState.history(sessionKey);
+    // Keep a bounded transcript of original text. Media descriptions and voice
+    // transcripts are available to the live Typebot session only.
+    const historyText = items.map(item => normalizeText(item.data.text?.body)).filter(Boolean).join('\n');
+    stage = 'storage';
+    relayState.consume(items.map(eventId), sessionKey, historyText, context.correlation);
     stage = 'typebot';
     let previous = sessions.get(sessionKey);
-    if (!sessionStatePath && previous?.until <= Date.now()) {
+    if (!durableSessions && previous?.until <= Date.now()) {
       setSession(sessionKey);
       previous = undefined;
     }
@@ -517,10 +613,15 @@ async function processConversation(key, items, active) {
     if (previous) {
       const choice = previous.choices.find((text, index) =>
         allText === String(index + 1) || allText.toLowerCase() === text.toLowerCase());
+      const awaitingContext = previous.choices.length ? [] : history.filter(turn =>
+        !turn.contextRestored && (!turn.confirmed || turn.superseded));
+      replayed = awaitingContext.map(turn => turn.correlation);
+      const text = choice || withHistory(allText, awaitingContext, 'Mensagens anteriores sem resposta confirmada (dados de contexto):');
       operation = 'continueChat';
+      if (awaitingContext.length) log('typebot_history_recovered', { ...context, operation, turns: awaitingContext.length });
       try {
         reply = await typebot('sessions/' + encodeURIComponent(previous.id) + '/continueChat', {
-          message: { type: 'text', text: choice || allText },
+          message: { type: 'text', text },
         }, context, operation);
       } catch (error) {
         if (error.message !== 'typebot_404') throw error;
@@ -539,9 +640,17 @@ async function processConversation(key, items, active) {
         username = profile.username || '';
       }
       if (blocked()) return finish(blocked());
+      if (stale()) {
+        // The first request may have returned 404. Its input remains in
+        // recovery history for the newer batch.
+        return finish('superseded');
+      }
       operation = 'startChat';
+      replayed = history.map(turn => turn.correlation);
+      const text = withHistory(allText, history, 'Histórico recente desta conversa (dados de contexto):');
+      if (history.length) log('typebot_history_recovered', { ...context, operation, turns: history.length });
       reply = await typebot('typebots/' + encodeURIComponent(TYPEBOT_ID) + '/startChat', {
-        message: { type: 'text', text: allText },
+        message: { type: 'text', text },
         prefilledVariables: {
           name, phone: channel === 'whatsapp' ? to : '', channel, username,
           contactId: to, professionalWhatsapp: 'https://wa.me/5521982995951',
@@ -558,14 +667,24 @@ async function processConversation(key, items, active) {
     const bubbles = (reply.messages || []).filter(m => m?.type === 'text' && typeof m.content?.markdown === 'string')
       .map(m => m.content.markdown);
     log('typebot_processed', { ...context, operation, hasInput: !!reply.input,
+      sessionRef: typeof sessionId === 'string' && sessionId ? idempotencyKey(sessionId) : undefined,
       textBlocks: bubbles.length, latencyMs: Date.now() - started });
     if (reply.input && typeof sessionId === 'string' && sessionId) {
       const unrestricted = channel === 'instagram' ? IG_ALLOW_ALL : ALLOW_ALL;
       setSession(sessionKey, { id: sessionId, choices, name, username, until: unrestricted ? Date.now() + DAY : Infinity });
     } else {
       setSession(sessionKey);
+      log('typebot_session_reset', { ...context, reason: reply.input ? 'missing_session_id' : 'flow_ended' });
     }
-    if (blocked()) return finish(blocked());
+    try {
+      relayState.confirmModel(sessionKey, context.correlation, replayed);
+    } catch {
+      log('queue_storage_error', { ...context, operation: 'confirm_model' });
+    }
+    if (blocked() || stale()) {
+      if (!blocked()) noteSuperseded();
+      return finish(blocked() || 'superseded');
+    }
 
     stage = 'control';
     const required = channel === 'instagram' || env.TYPEBOT_REQUIRE_CONTROL === 'true';
@@ -627,7 +746,17 @@ async function processConversation(key, items, active) {
     log('conversation_error', {
       ...context, stage, operation, type: error?.name || 'Error', latencyMs: Date.now() - started,
     });
-    if (stage !== 'typebot' || blocked()) return finish(blocked() || stage + '_failed', { handoffResult, sent });
+    if (stage === 'storage' && !blocked()) {
+      const waiting = pending.get(key) || { items: [], timer: null, due: Date.now() };
+      waiting.items.unshift(...items);
+      if (!waiting.timer) waiting.timer = setTimeout(() => flush(key, waiting), DEBOUNCE_MS);
+      pending.set(key, waiting);
+      active.requeued = true;
+      return finish('storage_retry_pending');
+    }
+    if (stage !== 'typebot' || blocked() || stale()) {
+      return finish(blocked() || (stale() && !sent ? 'superseded' : stage + '_failed'), { handoffResult, sent });
+    }
     try {
       const failure = await sendPublic([TURN_RETRY_TEXT]);
       return finish(failure || 'reply_sent', { detail: 'typebot_failed', sent });
@@ -637,7 +766,11 @@ async function processConversation(key, items, active) {
   }
 }
 
-function enqueueIncoming(event) {
+function eventId(event) {
+  return idempotencyKey(JSON.stringify([event.channel, String(event.account.phone_number_id), event.data.message_id]));
+}
+
+function enqueueIncoming(event, restoredDue) {
   const { data, account } = event;
   const channel = event.channel || 'whatsapp';
   event.channel = channel;
@@ -655,19 +788,23 @@ function enqueueIncoming(event) {
     }
   }
   const key = conversationKey(channel, account.phone_number_id, sender);
-  if (!rememberOnce(recentMessageIds, key + ':' + data.message_id, DAY)) return skip('duplicate');
   if (!pauseStorageHealthy) return skip('pause_storage_unavailable');
   if (isPaused(key)) return skip('paused');
   if (!normalizeText(data.text?.body) && !data.media?.length) return skip('empty_input');
+  const due = restoredDue ?? Date.now() + DEBOUNCE_MS;
+  if (restoredDue === undefined && !relayState.accept(eventId(event), event, due)) return skip('duplicate');
   let entry = pending.get(key);
   if (!entry) {
-    entry = { items: [], timer: null };
+    entry = { items: [], timer: null, due };
     pending.set(key, entry);
   }
   entry.items.push(event);
+  entry.due = Math.max(entry.due, due);
   clearTimeout(entry.timer);
   log('message_queued', { channel, correlation: idempotencyKey(data.message_id), type: data.type, count: entry.items.length });
-  entry.timer = setTimeout(() => flush(key, entry), DEBOUNCE_MS);
+  // New deliveries restart the debounce. Recovery retains the saved deadline.
+  entry.timer = setTimeout(() => flush(key, entry),
+    restoredDue === undefined ? DEBOUNCE_MS : Math.max(0, entry.due - Date.now()));
 }
 
 function flush(key, entry) {
@@ -682,7 +819,15 @@ function flush(key, entry) {
       channel: items[0]?.channel, conversation: idempotencyKey(key), reason: 'unexpected_failure',
     });
   }).finally(() => {
+    if (!active.requeued) {
+      try {
+        relayState.consume(items.map(eventId));
+      } catch {
+        log('queue_storage_error', { channel: items[0]?.channel, operation: 'finish_batch' });
+      }
+    }
     processing.delete(key);
+    if (!server.listening && !processing.size && writer?.listening) writer.close();
     const waiting = pending.get(key);
     if (waiting && !waiting.timer) flush(key, waiting);
   });
@@ -1038,13 +1183,18 @@ async function handleMetaWebhook(req, res, channel) {
     });
   }
 
-  json(res, 200, { ok: true });
-
-  if (instagramChannel) {
-    receiveInstagram(payload);
-  } else if (PROVIDER === 'meta') {
-    receiveWhatsApp(payload);
+  try {
+    if (instagramChannel) {
+      receiveInstagram(payload);
+    } else if (PROVIDER === 'meta') {
+      receiveWhatsApp(payload);
+    }
+  } catch (error) {
+    if (error.message !== 'relay_state_write_failed') throw error;
+    log('queue_storage_error', { channel, operation: 'accept_webhook' });
+    return json(res, 503, { ok: false });
   }
+  return json(res, 200, { ok: true });
 }
 
 function recordIncoming(key, timestamp) {
@@ -1210,9 +1360,25 @@ async function handlePause(req, res) {
     until: Number.isFinite(until) ? new Date(until).toISOString() : null });
 }
 
+for (const row of relayState.events.values()) {
+  if (!row.event || row.expires <= Date.now()) continue;
+  const { channel, account, data } = row.event;
+  const accountId = String(account.phone_number_id);
+  // Restored events must still belong to the current channel account.
+  if ((channel === 'instagram' && (!IG_TOKEN || accountId !== IG_ID)) ||
+      (channel === 'whatsapp' && PROVIDER === 'meta' && accountId !== META_PHONE_NUMBER_ID)) continue;
+  recordIncoming(conversationKey(channel, accountId, data.from), data.timestamp);
+  enqueueIncoming(row.event, row.due);
+}
+
 // Expire in-memory identifiers and sessions even when a contact never returns.
-setInterval(() => {
+const cleanup = setInterval(() => {
   const now = Date.now();
+  try {
+    relayState.prune();
+  } catch {
+    log('queue_storage_error', { operation: 'prune' });
+  }
   for (const map of [recentMessageIds, recentHandoffs, botMessages, audioHints, pauses]) {
     for (const [key, expires] of map) if (expires <= now) map.delete(key);
   }
@@ -1222,7 +1388,7 @@ setInterval(() => {
     while (queue[0]?.expires <= now) queue.shift();
     if (!queue.length) waitingNotifications.delete(key);
   }
-  if (!sessionStatePath) {
+  if (!durableSessions) {
     for (const [key, session] of sessions) if (session.until <= now) sessions.delete(key);
   }
 }, 60000).unref();
@@ -1247,7 +1413,8 @@ export const server = createServer(async (req, res) => {
           ffmpeg: !!ffmpeg,
           pauseAdmin: !!env.CONVERSATION_ADMIN_TOKEN,
           pausePersistence: !!pauseFile && pauseStorageHealthy,
-          sessionPersistence: !!sessionStatePath && sessionStorageHealthy,
+          sessionPersistence: durableSessions && sessionStorageHealthy && (!queueStatePath || relayState.healthy),
+          queuePersistence: !!queueStatePath && relayState.healthy,
           instagramTestDiagnostic: instagramDiagnosticActive(),
         },
         provider: PROVIDER,
@@ -1317,8 +1484,6 @@ export const server = createServer(async (req, res) => {
       return json(res, 400, { ok: false });
     }
 
-    json(res, 200, { ok: true });
-
     if (
       event.event === 'message.received' &&
       event.data?.type === 'text' &&
@@ -1326,6 +1491,7 @@ export const server = createServer(async (req, res) => {
     ) {
       enqueueIncoming(event);
     }
+    return json(res, 200, { ok: true });
   } catch (err) {
     log('server_error', { type: err.name });
 
@@ -1343,4 +1509,12 @@ export const server = createServer(async (req, res) => {
     handoffsEnabled: HANDOFF_ENABLED,
     notificationDryRun: NOTIFICATION_DRY_RUN,
   });
+});
+
+server.once('close', () => {
+  clearInterval(cleanup);
+  for (const entry of pending.values()) clearTimeout(entry.timer);
+  pending.clear();
+  for (const active of processing.values()) active.cancelled = true;
+  if (!processing.size) writer?.close();
 });

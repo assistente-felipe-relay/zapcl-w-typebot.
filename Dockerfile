@@ -3,6 +3,6 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY relay.mjs media.mjs controls.mjs ./
+COPY relay.mjs media.mjs controls.mjs relay-state.mjs ./
 USER node
 CMD ["node", "relay.mjs"]

@@ -101,7 +101,7 @@ test('55 turnos comerciais preservam a sessão e recuperam falhas no relay', asy
     [5, { input: 'Posso deixar para o mês que vem?', output: [reply, 'Podemos conversar quando for melhor para você.'] }],
     [7, { input: 'Antes de preço, qual condição faria sentido para vocês?', output: [reply, 'Vamos alinhar primeiro sua necessidade.'] }],
     [8, { output: [handoff, 'Quais horários são melhores?'], reason: 'handoff', status: 'disabled', expected: 'Quais horários são melhores?' }],
-    [9, { output: [handoff, 'Encaminhei o pedido. Quais horários são melhores?'], reason: 'handoff_status_filtered', status: 'disabled', sendCount: 2, expected: 'Quais horários são melhores?' }],
+    [9, { output: [handoff, 'Encaminhei o pedido. Quais horários são melhores?'], reason: 'handoff_status_filtered', status: 'disabled', expected: 'Quais horários são melhores?' }],
     [10, { output: ['[[RELAY_V1]]inválido', 'Você prefere pela manhã?'], reason: 'invalid_control', expected: 'Você prefere pela manhã?' }],
     [11, { output: ['[[RELAY_V1]]inválido'], reason: 'invalid_control', expected: 'Pode reenviar' }],
     [12, { output: [decision('personal', 'ignore'), 'Posso conversar sobre isso com você.'], reason: 'typebot_silence_recovered', expected: 'Posso conversar' }],
@@ -122,6 +122,10 @@ test('55 turnos comerciais preservam a sessão e recuperam falhas no relay', asy
     [28, { fragments: ['Prefiro adiar.', 'Quais condições ficam disponíveis?'] }],
     [31, { output: [decision('lead', 'ignore')], reason: 'typebot_silence_recovered', expected: 'Pode reenviar' }],
     [32, { output: [decision('human', 'pause'), 'Posso esclarecer essa dúvida por aqui.'], reason: 'typebot_pause_recovered', expected: 'Posso esclarecer' }],
+    [36, { input: 'Como obtenho suporte?', output: [decision('support', 'reply'), 'Qual problema você encontrou?'] }],
+    [37, { input: 'Preciso de orientação financeira.', output: [decision('finance', 'reply'), 'Qual informação você precisa?'] }],
+    [38, { input: 'Posso comentar algo pessoal?', output: [decision('personal', 'reply'), 'Pode me contar.'], reason: 'typebot_silence_recovered', expected: 'Pode me contar.' }],
+    [39, { input: 'Podemos voltar à proposta?', output: [reply, 'Qual opção quer avaliar?'] }],
     [41, { output: ['[[SEM_RESPOSTA]]'], reason: 'typebot_silence_recovered', expected: 'Pode reenviar' }],
     [49, { output: [decision('human', 'pause')], reason: 'typebot_pause_recovered', expected: 'Pode reenviar' }],
   ]);
@@ -154,12 +158,15 @@ test('55 turnos comerciais preservam a sessão e recuperam falhas no relay', asy
     if (current.reason) assert.equal(outcome.detail, current.reason, 'turno ' + turn);
     if (current.status) assert.equal(outcome.handoffResult, current.status);
     const outgoing = f.wa.slice(sends);
-    if (current.silent !== 'send_failed') assert.equal(outgoing.length, current.silent ? 0 : (current.sendCount || 1), 'turno ' + turn);
+    if (current.silent !== 'send_failed') assert.equal(outgoing.length, current.silent ? 0 : 1, 'turno ' + turn);
     if (current.expected) assert.ok(outgoing.some(message => message.text.body.includes(current.expected)), 'turno ' + turn);
     const modelCalls = f.typebot.slice(calls);
     assert.equal(modelCalls.length, current.invalidSession ? 2 : 1, 'turno ' + turn);
     assert.equal(modelCalls[0].operation, turn === 1 ? 'startChat' : 'continueChat');
-    assert.equal(modelCalls[0].input, current.fragments?.join('\n') || text);
+    const expectedInput = current.fragments?.join('\n') || text;
+    assert.equal(modelCalls[0].input.split('\n\nMensagem atual:\n').at(-1), expectedInput);
+    if (turn === 18) assert.match(modelCalls[0].input, /E para duas pessoas/);
+    if (turn === 19) assert.equal(modelCalls[0].input, expectedInput, 'o contexto recuperado não é reenviado indefinidamente');
   }
   assert.equal(f.typebot.filter(call => call.operation === 'startChat').length, 2);
   assert.ok(f.wa.every(message => message.to === phone && !/RELAY_V1|texto interno|Encaminhei|Pagamento confirmado/.test(message.text.body)));
@@ -171,7 +178,8 @@ test('dry-run preserva texto neutro e nunca confirma o encaminhamento', async t 
   await f.message('Quero uma avaliação');
   const outcome = await f.outcomeAfter(0);
   assert.equal(outcome.handoffResult, 'dry_run');
-  assert.equal(f.wa[0].text.body, 'Qual sua disponibilidade?');
+  assert.equal(f.wa.length, 1);
+  assert.match(f.wa[0].text.body, /^Qual sua disponibilidade\?/);
   assert.ok(f.wa.every(message => message.to === phone && !/já recebeu/.test(message.text.body)));
 });
 

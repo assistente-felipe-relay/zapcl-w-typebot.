@@ -77,13 +77,16 @@ test('webhooks simulados preservam WhatsApp e isolam sessões, mídia, duplicata
     if (href.includes('/startChat') || href.includes('/continueChat')) {
       const instagram = body.prefilledVariables?.channel === 'instagram' || href.includes('session-ig');
       const isHandoff = body.message.text === 'Encaminhar duas demandas';
+      const isStory = body.message.text.includes('Resposta a story');
+      const natural = isHandoff ? ['Resposta de encaminhamento'] :
+        isStory ? ['Resposta de teste', 'Resposta de teste', 'Detalhe do story'] : ['Resposta de teste'];
       const control = isHandoff
         ? '[[RELAY_V1]]{"category":"support","action":"handoff","route":"support","items":[{"request":"Dúvida da refeição"},{"request":"Dúvida do treino"}]}'
         : replyControl;
       return Response.json({
         sessionId: instagram ? 'session-ig' : 'session-wa',
         input: { type: 'text input' },
-        messages: [...(instagram ? [control] : []), isHandoff ? 'Resposta de encaminhamento' : 'Resposta de teste']
+        messages: [...(instagram ? [control] : []), ...natural]
           .map(markdown => ({ type: 'text', content: { markdown } })),
       });
     }
@@ -157,17 +160,15 @@ test('webhooks simulados preservam WhatsApp e isolam sessões, mídia, duplicata
   await post('/webhook/meta', wa([waText('later', 'Chegou durante a transcrição')]));
   releaseTranscription();
   const first = await waitFor(() => calls.find(call => call.body?.prefilledVariables?.channel === 'whatsapp'));
-  assert.match(first.body.message.text, /^Primeiro texto\n.*\nPreciso trocar o lanche e ajustar o horário\.$/);
+  assert.match(first.body.message.text, /^Primeiro texto\n.*\nPreciso trocar o lanche e ajustar o horário\.\nChegou durante a transcrição$/);
   const story = await waitFor(() => calls.find(call => call.body?.prefilledVariables?.channel === 'instagram'));
   assert.match(story.body.message.text, /Resposta a story[\s\S]*Print de treino/);
   assert.equal(story.body.prefilledVariables.phone, '');
   assert.equal(story.body.prefilledVariables.username, 'tester');
-  await waitFor(() => calls.find(call => call.href.includes('graph.instagram.com') && call.body?.message?.text === 'Resposta de teste'));
+  await waitFor(() => calls.find(call => call.href.includes('graph.instagram.com') && call.body?.message?.text === 'Resposta de teste\n\nDetalhe do story'));
   await post('/webhook/instagram', ig([igMessage('ig-bot-1', 'Resposta de teste', '500', user, { is_echo: true })]));
   await post('/webhook/instagram', ig([igMessage('after-echo', 'Outra dúvida')]));
   await waitFor(() => calls.find(call => call.href.includes('/sessions/session-ig/continueChat')));
-  const next = await waitFor(() => calls.find(call => call.href.includes('/sessions/session-wa/continueChat')));
-  assert.equal(next.body.message.text, 'Chegou durante a transcrição');
   assert.equal(calls.filter(call => call.href.endsWith('/audio/transcriptions')).length, 1);
   await post('/webhook/instagram', ig([igMessage('human-1', 'Atendimento manual', '500', user, { is_echo: true })]));
   const state = JSON.parse(await readFile(pauseFile, 'utf8'));
@@ -191,6 +192,8 @@ test('webhooks simulados preservam WhatsApp e isolam sessões, mídia, duplicata
   assert.deepEqual(JSON.parse(await readFile(pauseFile, 'utf8')), []);
   assert.equal(calls.some(call => /Bloqueado|Ignorado|durante pausa|Janela expirada|Ainda fora da lista/.test(call.body?.message?.text || '')), false);
   await waitFor(() => logs.find(event => event.event === 'conversation_outcome' && event.reason === 'window_expired'));
+  assert.ok(calls.some(call => call.body?.to === user &&
+    call.body?.text?.body === 'Resposta de teste\n\nSe puder, envie as próximas dúvidas por escrito.'));
   server.closeAllConnections();
   await new Promise(resolve => server.close(resolve));
   const { server: restarted } = await import('../relay.mjs?session-restart');
