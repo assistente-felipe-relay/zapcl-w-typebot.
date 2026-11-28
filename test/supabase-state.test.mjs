@@ -1,0 +1,323 @@
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
+import { setImmediate } from 'node:timers/promises';
+import { test } from 'node:test';
+import { PGlite } from '@electric-sql/pglite';
+import { SupabaseState } from '../supabase-state.mjs';
+
+const url = 'https://relay-test.supabase.co';
+const secretKey = 'sb_secret_test_only';
+const encryptionSecret = '4a'.repeat(32);
+const appSecret = 'fake-webhook-secret';
+const sql = await readFile(new URL('../supabase/migrations/001_relay_state.sql', import.meta.url), 'utf8');
+const retentionSql = await readFile(new URL('../supabase/migrations/002_retention.sql', import.meta.url), 'utf8');
+let instance = 0;
+
+async function database(t) {
+  const db = new PGlite();
+  t.after(() => db.close());
+  await db.exec('create role anon; create role authenticated; create role service_role bypassrls;');
+  await db.exec(sql);
+  const parameters = {
+    acquire: ['p_owner'],
+    write: ['p_owner', 'p_upserts', 'p_deletes'],
+    release: ['p_owner'],
+  };
+  async function rpc(target, options) {
+    assert.equal(options.headers.apikey, secretKey);
+    assert.equal(options.redirect, 'error');
+    const name = new URL(target).pathname.split('/').at(-1).replace('felipe_relay_', '');
+    const keys = parameters[name];
+    assert.ok(keys);
+    const body = JSON.parse(options.body);
+    const placeholders = keys.map((_, index) => '$' + (index + 1)).join(', ');
+    const args = keys.map(key => key === 'p_owner' ? body[key] : JSON.stringify(body[key]));
+    const result = await db.query('select public.felipe_relay_' + name + '(' + placeholders + ') as result', args);
+    return Response.json(result.rows[0].result);
+  }
+  const expireWriter = () => db.exec("update relay_private.writer set expires_at = '-infinity'");
+  return { db, rpc, expireWriter };
+}
+
+function useFetch(t, mock) {
+  const original = globalThis.fetch;
+  globalThis.fetch = mock;
+  t.after(() => { globalThis.fetch = original; });
+  return original;
+}
+
+function state(overrides = {}) {
+  return new SupabaseState({ url, secretKey, encryptionSecret, log: () => {}, ...overrides });
+}
+
+test('SQL efetivo isola as credenciais e cerca o escritor anterior mesmo em concorrência', async t => {
+  const { db, rpc, expireWriter } = await database(t);
+  useFetch(t, rpc);
+  await db.exec(sql);
+  const flags = await db.query(`select
+    has_function_privilege('anon', 'public.felipe_relay_acquire(uuid)', 'execute') as anon_rpc,
+    has_function_privilege('authenticated', 'public.felipe_relay_write(uuid,jsonb,jsonb)', 'execute') as auth_rpc,
+    has_function_privilege('service_role', 'public.felipe_relay_write(uuid,jsonb,jsonb)', 'execute') as relay_rpc,
+    has_schema_privilege('service_role', 'relay_private', 'usage') as relay_schema`);
+  assert.deepEqual(flags.rows[0], { anon_rpc: false, auth_rpc: false, relay_rpc: true, relay_schema: false });
+  assert.throws(() => state({ url: 'https://other.invalid' }), /invalid_supabase_relay_url/);
+  assert.throws(() => state({ secretKey: 'sb_publishable_test' }), /invalid_supabase_relay_secret_key/);
+
+  const candidates = [state(), state()];
+  await Promise.all(candidates.map(candidate => candidate.maintain()));
+  const [owner] = candidates.filter(candidate => candidate.healthy);
+  const [standby] = candidates.filter(candidate => !candidate.healthy);
+  assert.ok(owner);
+  assert.ok(standby);
+  await owner.accept('evt', { message: 'Conteúdo sigiloso fictício' }, Date.now());
+  await owner.consume(['evt'], 'chat', 'Histórico fictício do cliente', 'lote');
+  await owner.setSession('chat', { id: 'sessao-privada', choices: ['Manhã', 'Tarde'] });
+  await owner.setPause('outro-chat', Infinity);
+  assert.equal(await owner.accept('evt', {}, Date.now()), false);
+
+  const contents = await db.query('select kind, ref, ciphertext, expires_at from relay_private.records');
+  assert.deepEqual(contents.rows.map(row => row.kind).sort(), ['event', 'history', 'pause', 'session']);
+  assert.doesNotMatch(JSON.stringify(contents.rows), /Histórico|sigiloso|sessao-privada/);
+  await assert.rejects(db.query('select public.felipe_relay_write($1, $2::jsonb, $3::jsonb)', [
+    owner.owner, JSON.stringify([{ kind: 'invalid', ref: 'invalid', ciphertext: 'invalid' }]),
+    JSON.stringify([{ kind: 'event', ref: 'evt' }]),
+  ]));
+  assert.equal((await db.query("select count(*)::int as n from relay_private.records where ref = 'evt'")).rows[0].n, 1);
+  await expireWriter();
+  await standby.maintain();
+  await assert.rejects(owner.fence(), /relay_state_write_failed/);
+  assert.equal(owner.healthy, false);
+  assert.equal(standby.healthy, true);
+  assert.equal(await standby.accept('evt', {}, Date.now()), false);
+  assert.equal(standby.history('chat')[0].text, 'Histórico fictício do cliente');
+  assert.deepEqual(standby.sessions.get('chat').choices, ['Manhã', 'Tarde']);
+  assert.equal(standby.pauses.get('outro-chat'), Infinity);
+  await standby.close();
+
+  const wrongKey = state({ encryptionSecret: 'ab'.repeat(32) });
+  await wrongKey.maintain();
+  assert.equal(wrongKey.healthy, false);
+  const oldRecords = await db.query('select count(*)::int as count from relay_private.records');
+  assert.equal(oldRecords.rows[0].count, 4);
+});
+
+test('retenção SQL apaga registros expirados e não apaga uma pausa sem prazo', async t => {
+  const { db, rpc } = await database(t);
+  useFetch(t, rpc);
+  const backend = state();
+  await backend.maintain();
+  await backend.accept('evt', { message: 'contexto' }, Date.now());
+  await backend.consume(['evt'], 'chat', 'texto', 'lote');
+  await backend.setSession('chat', { id: 'sessao', choices: [] });
+  await backend.setPause('timed', Date.now() + 3600000);
+  await backend.setPause('manual', Infinity);
+  await db.exec("update relay_private.records set expires_at = clock_timestamp() - interval '1 minute' where ref <> 'manual'");
+  // PGlite runs the actual prune function. The hosted pg_cron daemon is not
+  // present in PGlite, so substitute only its scheduling entry point here.
+  await db.exec(`create schema cron;
+    create function cron.schedule(job text, timetable text, command text) returns bigint
+    language plpgsql as $$ begin
+      if timetable <> '* * * * *' then raise exception 'unexpected schedule'; end if;
+      execute command;
+      return 1;
+    end $$;`);
+  await db.exec(retentionSql);
+  const kept = await db.query('select kind, ref from relay_private.records');
+  assert.deepEqual(kept.rows, [{ kind: 'pause', ref: 'manual' }]);
+  await backend.close();
+  const restored = state();
+  await restored.maintain();
+  assert.equal(restored.events.size, 0);
+  assert.equal(restored.sessions.size, 0);
+  assert.equal(restored.pauses.get('manual'), Infinity);
+  await restored.close();
+});
+
+test('um commit com ACK perdido é recuperado e não reaplicado', async t => {
+  const { rpc, expireWriter } = await database(t);
+  let loseAck = true;
+  useFetch(t, async (target, options) => {
+    const result = await rpc(target, options);
+    if (target.endsWith('_write') && loseAck) {
+      loseAck = false;
+      throw new TypeError('fake timeout after commit');
+    }
+    return result;
+  });
+  const original = state();
+  await original.maintain();
+  await assert.rejects(original.accept('same', { text: 'ack perdido' }, Date.now()), /relay_state_write_failed/);
+  assert.equal(original.healthy, false);
+  const replacement = state();
+  await replacement.maintain();
+  assert.equal(replacement.healthy, false);
+  await expireWriter();
+  await replacement.maintain();
+  assert.equal(replacement.events.get('same').event.text, 'ack perdido');
+  assert.equal(await replacement.accept('same', {}, Date.now()), false);
+  await replacement.close();
+});
+
+async function eventually(check) {
+  for (let tries = 0; tries < 500; tries++) {
+    const result = await check();
+    if (result) return result;
+    await setImmediate();
+  }
+  assert.fail('evento simulado não ocorreu');
+}
+
+test('relay restaura fila e sessões no Postgres e separa WhatsApp de Instagram durante reinício', async t => {
+  const { db, rpc } = await database(t);
+  const sender = '5521998000001';
+  Object.assign(process.env, {
+    PORT: '0', SUPABASE_RELAY_URL: url, SUPABASE_RELAY_SECRET_KEY: secretKey,
+    RELAY_STATE_ENCRYPTION_KEY: encryptionSecret, RELAY_STATE_PATH: '', SESSION_STATE_PATH: '', PAUSE_STATE_PATH: '',
+    ALLOW_ALL_CONTACTS: 'false', INSTAGRAM_ALLOW_ALL_CONTACTS: 'false', HANDOFF_ENABLED: 'false',
+    NOTIFICATION_DRY_RUN: 'true', DEBOUNCE_MS: '', SEND_DELAY_MS: '0',
+    WHATSAPP_PROVIDER: 'meta', TEST_PHONE: sender, META_PHONE_NUMBER_ID: '99', META_ACCESS_TOKEN: 'fake-wa',
+    META_APP_SECRET: appSecret, INSTAGRAM_ACCOUNT_ID: '500', INSTAGRAM_ACCESS_TOKEN: 'fake-ig',
+    INSTAGRAM_TEST_USERS: sender, TYPEBOT_API: 'https://typebot.invalid/api', TYPEBOT_REQUIRE_CONTROL: 'true',
+    CONVERSATION_ADMIN_TOKEN: 'fake-admin-secret', OPENAI_API_KEY: 'fake-openai-key',
+  });
+  const modelCalls = [];
+  const outputs = [];
+  let transcriptions = 0;
+  let releaseMedia;
+  const firstMedia = new Promise(resolve => { releaseMedia = resolve; });
+  const http = useFetch(t, async (target, options) => {
+    const address = new URL(target);
+    if (address.origin === url) return rpc(target, options);
+    if (address.pathname.endsWith('/mock-audio-id')) {
+      return Response.json({ url: 'https://lookaside.fbsbx.com/mock', mime_type: 'audio/mpeg' });
+    }
+    if (address.hostname === 'lookaside.fbsbx.com') return new Response('áudio simulado');
+    if (address.hostname === 'api.openai.com') {
+      transcriptions++;
+      if (transcriptions === 1) await firstMedia;
+      return Response.json({ text: 'Áudio retomado' });
+    }
+    if (address.hostname === 'graph.instagram.com' && address.search) return Response.json({ username: 'testador' });
+    const body = JSON.parse(options.body);
+    if (address.hostname === 'graph.facebook.com' || address.hostname === 'graph.instagram.com') {
+      outputs.push({ provider: address.hostname, body });
+      return Response.json(address.hostname === 'graph.facebook.com' ?
+        { messages: [{ id: 'wa-' + outputs.length }] } : { message_id: 'ig-' + outputs.length });
+    }
+    assert.equal(address.hostname, 'typebot.invalid');
+    modelCalls.push({ path: address.pathname, text: body.message.text });
+    const channel = body.prefilledVariables?.channel || (address.pathname.includes('local-instagram') ? 'instagram' : 'whatsapp');
+    return Response.json({
+      sessionId: 'local-' + channel, input: { type: 'text input' },
+      messages: ['[[RELAY_V1]]{"category":"lead","action":"reply"}', 'Primeiro bloco', 'Primeiro bloco', 'Segundo bloco']
+        .map(markdown => ({ type: 'text', content: { markdown } })),
+    });
+  });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  let server;
+  let base;
+  async function boot() {
+    ({ server } = await import('../relay.mjs?supabase-test=' + (++instance)));
+    if (!server.listening) await once(server, 'listening');
+    base = 'http://127.0.0.1:' + server.address().port;
+  }
+  async function stop() {
+    if (!server) return;
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    server = undefined;
+    await eventually(async () => (await db.query('select owner from relay_private.writer')).rows[0].owner === null);
+  }
+  t.after(stop);
+  async function post(channel, mid, text, from = sender, target = base, kind = 'text') {
+    const wa = channel === 'whatsapp';
+    const now = Date.now();
+    const body = JSON.stringify(wa ? {
+      object: 'whatsapp_business_account', entry: [{ changes: [{ field: 'messages', value: {
+        metadata: { phone_number_id: '99', display_phone_number: '5521998000000' },
+        messages: [{
+          id: mid, from, timestamp: Math.floor(now / 1000), type: kind,
+          ...(kind === 'audio' ? { audio: { id: 'mock-audio-id' } } : { text: { body: text } }),
+        }],
+      } }] }],
+    } : {
+      object: 'instagram', entry: [{ id: '500', messaging: [{
+        sender: { id: from }, recipient: { id: '500' }, timestamp: now, message: { mid, text },
+      }] }],
+    });
+    const mac = createHmac('sha256', appSecret).update(body).digest('hex');
+    const response = await http(target + '/webhook/' + (wa ? 'meta' : 'instagram'), {
+      method: 'POST', body, headers: { 'x-hub-signature-256': 'sha256=' + mac },
+    });
+    await response.text();
+    return response.status;
+  }
+  async function admin(channel, action) {
+    const response = await http(base + '/admin/conversation', {
+      method: 'POST', headers: { 'x-relay-token': 'fake-admin-secret' },
+      body: JSON.stringify({ channel, contact: sender, action, ...(action === 'pause' ? { durationMs: 0 } : {}) }),
+    });
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  await boot();
+  const health = await http(base + '/').then(response => response.json());
+  assert.equal(health.integrations.storageBackend, 'supabase');
+  assert.equal(health.integrations.queuePersistence, true);
+  assert.equal(health.integrations.sessionPersistence, true);
+  assert.equal(health.debounceMs, 20000);
+  const { server: standby } = await import('../relay.mjs?supabase-standby=' + (++instance));
+  if (!standby.listening) await once(standby, 'listening');
+  const standbyBase = 'http://127.0.0.1:' + standby.address().port;
+  assert.equal(await post('whatsapp', 'standby', 'Não pode confirmar a fila', sender, standbyBase), 503);
+  standby.closeAllConnections();
+  await new Promise(resolve => standby.close(resolve));
+
+  assert.equal(await post('whatsapp', 'same-id', 'Turno WA'), 200);
+  assert.equal(await post('instagram', 'same-id', 'Turno IG'), 200);
+  assert.equal(await post('instagram', 'blocked', 'Não autorizado', '12345'), 200);
+  assert.equal(modelCalls.length, 0);
+  await stop();
+  await boot();
+  t.mock.timers.tick(20001);
+  await eventually(() => outputs.length === 2);
+  assert.deepEqual(new Set(outputs.map(item => item.provider)), new Set(['graph.instagram.com', 'graph.facebook.com']));
+  assert.ok(outputs.every(call => (call.body.text?.body || call.body.message?.text) === 'Primeiro bloco\n\nSegundo bloco'));
+  assert.deepEqual(modelCalls.map(call => call.text).sort(), ['Turno IG', 'Turno WA']);
+  await stop();
+  await boot();
+
+  await post('whatsapp', 'same-id', 'Turno WA');
+  await post('instagram', 'same-id', 'Turno IG');
+  await post('whatsapp', 'next-id', 'Continuação WA');
+  await post('instagram', 'next-id', 'Continuação IG');
+  t.mock.timers.tick(20001);
+  await eventually(() => outputs.length === 4);
+  assert.equal(modelCalls.length, 4);
+  assert.match(modelCalls.find(call => call.text === 'Continuação WA').path, /sessions\/local-whatsapp\/continueChat$/);
+  assert.match(modelCalls.find(call => call.text === 'Continuação IG').path, /sessions\/local-instagram\/continueChat$/);
+  assert.equal((await admin('instagram', 'pause')).indefinite, true);
+  assert.equal((await admin('whatsapp', 'status')).paused, false);
+  await stop();
+  await boot();
+  assert.equal((await admin('instagram', 'status')).indefinite, true);
+  assert.equal((await admin('instagram', 'resume')).paused, false);
+
+  assert.equal(await post('whatsapp', 'audio-recovery', '', sender, base, 'audio'), 200);
+  t.mock.timers.tick(20001);
+  await eventually(() => transcriptions === 1);
+  const closed = once(server, 'close');
+  const stopping = stop();
+  await closed;
+  releaseMedia();
+  await stopping;
+  assert.equal(outputs.length, 4);
+  await boot();
+  t.mock.timers.tick(1);
+  await eventually(() => outputs.length === 5);
+  assert.equal(transcriptions, 2);
+  assert.match(modelCalls.at(-1).text, /Áudio retomado/);
+  await stop();
+});

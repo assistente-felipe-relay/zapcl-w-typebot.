@@ -38,6 +38,9 @@ Para homologar, troque somente o domínio pela URL do serviço de testes. O endp
 | `FFMPEG_PATH` | Opcional, caminho do binário, padrão `ffmpeg` |
 | `TYPEBOT_REQUIRE_CONTROL` | `false` mantém respostas legadas no WhatsApp. `true` exige o novo controle. Instagram exige o controle em ambos os casos |
 | `CONVERSATION_ADMIN_TOKEN` | Segredo exclusivo para operações administrativas |
+| `SUPABASE_RELAY_URL` | URL HTTPS `https://<project-ref>.supabase.co` de um projeto exclusivo do Assistente Felipe |
+| `SUPABASE_RELAY_SECRET_KEY` | Chave de servidor `sb_secret_…` desse projeto. Guarde apenas nos segredos do Render |
+| `RELAY_STATE_ENCRYPTION_KEY` | Chave aleatória estável de 32 bytes em hexadecimal. Necessária com Supabase, separada da chave de API |
 | `RELAY_STATE_PATH` | Opcional para execução em memória. Necessário em volume persistente para recuperar fila, deduplicação, sessões e contexto após reinício. Exemplo `/var/data/relay-state.enc` |
 | `SESSION_STATE_PATH` | Arquivo de sessão do formato legado. Pode ser mantido para importar IDs na primeira inicialização com `RELAY_STATE_PATH`. Use caminhos distintos |
 | `PAUSE_STATE_PATH` | Opcional, caminho de arquivo em disco persistente gravável pela instância para preservar pausas após reinício |
@@ -113,6 +116,30 @@ Em um cliente HTTP local, como o Postman Desktop, use método **POST** e a URL a
 3. Para reverter, abra **Render → Deploys**, selecione o último deploy bem-sucedido da versão anterior e clique em **Rollback**. Restaure o public ID/fluxo anterior do Typebot e, caso tenham sido alteradas, as configurações de webhook da Meta. Mantenha o callback oficial do WhatsApp em `/webhook/meta`. Para restaurar o código na branch de produção, use uma reversão revisada do merge. [Rollback do Render](https://render.com/docs/rollbacks)
 
 ### Limites da versão
+
+## Supabase Free dedicado
+
+O backend Supabase é opcional. Ao configurá-lo, ele substitui os arquivos locais para fila, deduplicação, histórico, sessões e pausas administrativas. O backend de arquivo permanece disponível para rollback. A instalação mantém os callbacks da Meta, o Instructions e o contrato JSON do Typebot.
+
+### Preparação local
+
+Use Node 20 ou superior e execute `npm ci` e `npm test`. O PGlite é uma dependência de desenvolvimento. A suíte executa as funções SQL em Postgres local e simula apenas o transporte HTTP do Supabase, a Meta e o Typebot. O container de produção usa os módulos nativos do Node e dispensa PGlite.
+
+### Configuração manual, após autorização
+
+1. Abra [Novo projeto no Supabase](https://supabase.com/dashboard/new). Selecione sua organização Free, informe **Assistente Felipe** como nome do projeto, escolha a região permitida pela sua política de dados e guarde a senha de Postgres em local seguro. Confirme **Free** e clique em **Create new project**. Use um projeto novo, separado do Nexus Control.
+2. No projeto, clique em **SQL Editor → New query**. Cole [001_relay_state.sql](supabase/migrations/001_relay_state.sql), clique em **Run** e confira que a execução terminou com sucesso. Se preferir o link direto, abra `https://supabase.com/dashboard/project/<project-ref>/sql/new` substituindo o identificador do projeto. Mantenha a Data API ativa e deixe `relay_private` fora dos schemas expostos. As três funções RPC ficam no schema `public` com execução concedida ao papel de servidor. Os papéis públicos e autenticados ficam sem acesso.
+3. Abra **Integrations → Cron**, selecione o projeto e clique em **Enable Cron**. Volte ao **SQL Editor**, crie outra consulta e execute [002_retention.sql](supabase/migrations/002_retention.sql). Confira na aba **Jobs** a tarefa `assistente-felipe-relay-retention` e que ela completou pelo menos uma execução. [Abrir o Cron](https://supabase.com/dashboard/project/_/integrations/cron) · [Instruções oficiais do Cron](https://supabase.com/docs/guides/cron/install)
+4. No projeto, clique em **Connect** e anote a URL `https://<project-ref>.supabase.co`. Em **Settings → API Keys → Secret keys**, use a chave exclusiva deste ambiente ou clique em **New secret key** para criar uma chamada `assistente-felipe-relay`. Copie o valor `sb_secret_…` diretamente para o segredo do Render. Não publique essa chave no GitHub, Typebot ou chat. [Configurações de API Keys](https://supabase.com/dashboard/project/_/settings/api-keys) · [Guia de chaves do Supabase](https://supabase.com/docs/guides/getting-started/api-keys)
+5. Gere a chave de criptografia no Terminal com `openssl rand -hex 32` e guarde uma cópia em um gerenciador de segredos. Em [Render → Assistente Felipe → Environment](https://dashboard.render.com/), configure `SUPABASE_RELAY_URL`, `SUPABASE_RELAY_SECRET_KEY` e `RELAY_STATE_ENCRYPTION_KEY`. Mantenha essa última mesma chave em reinícios. Remova `RELAY_STATE_PATH`, `SESSION_STATE_PATH` e `PAUSE_STATE_PATH` da configuração Supabase para evitar dois armazenamentos ativos. Se houver sessão anterior em arquivo, preserve o arquivo para rollback. A primeira inicialização com Supabase abre sessões novas. Use **Save only** enquanto aguarda autorização para deploy.
+6. Preserve `ALLOW_ALL_CONTACTS=false`, `INSTAGRAM_ALLOW_ALL_CONTACTS=false`, as listas de teste dos dois canais, `DEBOUNCE_MS=20000`, `HANDOFF_ENABLED=false` e `NOTIFICATION_DRY_RUN=true`. Após um deploy autorizado, confira no health `integrations.storageBackend: supabase`, `queuePersistence: true` e `sessionPersistence: true`. Faça a homologação autorizada primeiro com contatos e dados de teste. Para rollback, restaure o deploy e as variáveis anteriores e mantenha o schema e o arquivo de estado que já usava.
+
+### Retenção e operação
+
+- O Supabase guarda referências opacas, categoria do registro, vencimento e conteúdo cifrado com AES-256-GCM. O conteúdo da fila é removido ao ser consumido ou expira em 24 horas. O identificador de deduplicação fica por sete dias. O histórico guarda até seis turnos curtos com vencimento individual de 24 horas. Sessões expiram após 30 dias de inatividade. Pausas temporárias expiram na data configurada. Uma pausa administrativa sem prazo permanece até retomada.
+- O Cron remove registros vencidos a cada minuto enquanto o banco está ativo, mesmo quando o relay está desligado. A contagem de histórico também é limitada durante a gravação. O plano Free pode pausar após inatividade e, nesse período, a limpeza programada aguarda a retomada do banco. Backups e exportações exigem sua própria política de retenção. [Limites do plano Free](https://supabase.com/pricing)
+- O relay usa uma única concessão de escrita compartilhada pelo projeto, com renovação e verificação transacional no Postgres. Uma instância em espera inicia sem enviar e responde HTTP 503 a webhooks válidos até obter a concessão. Se a instância anterior for interrompida abruptamente, a concessão pode levar até 90 segundos para vencer, mais a tentativa de recuperação seguinte. Durante indisponibilidade do banco o relay opera de forma segura e aguarda a recuperação. Um commit cuja confirmação se perde é recuperado lendo o banco, sem disparar o evento novamente. Uma requisição já submetida ao Typebot ou à Meta pode ter resultado incerto e não é reenviada automaticamente.
+- A carga inicial lê os registros ativos e é dimensionada para o volume de homologação. O Render Free ainda pode suspender o processo, e a primeira publicação real precisa validar a Data API, os callbacks e o Cron no projeto dedicado.
 
 ### Continuidade e deduplicação
 
