@@ -812,7 +812,7 @@ async function enqueueIncoming(event, restoredDue) {
   if (!normalizeText(data.text?.body) && !data.media?.length) return skip('empty_input');
   const due = restoredDue ?? Date.now() + DEBOUNCE_MS;
   const owner = relayState.owner;
-  if (restoredDue === undefined && !await relayState.accept(eventId(event), event, due)) return skip('duplicate');
+  if (restoredDue === undefined && !await relayState.accept(eventId(event), event, due, key)) return skip('duplicate');
   if (supabaseEnabled && (!relayState.healthy || owner !== relayState.owner)) return skip('writer_changed');
   if (isPaused(key)) {
     await relayState.consume([eventId(event)]);

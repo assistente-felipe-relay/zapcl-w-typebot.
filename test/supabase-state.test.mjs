@@ -12,6 +12,7 @@ const secretKey = 'sb_secret_test_only';
 const encryptionSecret = '4a'.repeat(32);
 const appSecret = 'fake-webhook-secret';
 const sql = await readFile(new URL('../supabase/migrations/001_relay_state.sql', import.meta.url), 'utf8');
+const rlsSql = await readFile(new URL('../supabase/migrations/003_contacts_rls.sql', import.meta.url), 'utf8');
 const retentionSql = await readFile(new URL('../supabase/migrations/002_retention.sql', import.meta.url), 'utf8');
 let instance = 0;
 
@@ -20,6 +21,7 @@ async function database(t) {
   t.after(() => db.close());
   await db.exec('create role anon; create role authenticated; create role service_role bypassrls;');
   await db.exec(sql);
+  await db.exec(rlsSql);
   const parameters = {
     acquire: ['p_owner'],
     write: ['p_owner', 'p_upserts', 'p_deletes'],
@@ -56,12 +58,22 @@ test('SQL efetivo isola as credenciais e cerca o escritor anterior mesmo em conc
   const { db, rpc, expireWriter } = await database(t);
   useFetch(t, rpc);
   await db.exec(sql);
+  await db.exec(rlsSql);
   const flags = await db.query(`select
     has_function_privilege('anon', 'public.felipe_relay_acquire(uuid)', 'execute') as anon_rpc,
     has_function_privilege('authenticated', 'public.felipe_relay_write(uuid,jsonb,jsonb)', 'execute') as auth_rpc,
     has_function_privilege('service_role', 'public.felipe_relay_write(uuid,jsonb,jsonb)', 'execute') as relay_rpc,
     has_schema_privilege('service_role', 'relay_private', 'usage') as relay_schema`);
   assert.deepEqual(flags.rows[0], { anon_rpc: false, auth_rpc: false, relay_rpc: true, relay_schema: false });
+  const rls = await db.query("select count(*)::int as n from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'relay_private' and c.relrowsecurity");
+  assert.equal(rls.rows[0].n, 2);
+  await db.exec('set role service_role');
+  await assert.rejects(db.query('select * from relay_private.records'), /permission denied/);
+  const rpcViaBackendRole = await db.query(
+    "select public.felipe_relay_acquire('2141b3e4-7460-47ff-b543-752e8801f076') as acquired",
+  );
+  assert.equal(rpcViaBackendRole.rows[0].acquired.acquired, true);
+  await db.exec("select public.felipe_relay_release('2141b3e4-7460-47ff-b543-752e8801f076'); reset role;");
   assert.throws(() => state({ url: 'https://other.invalid' }), /invalid_supabase_relay_url/);
   assert.throws(() => state({ secretKey: 'sb_publishable_test' }), /invalid_supabase_relay_secret_key/);
 
@@ -111,6 +123,11 @@ test('retenção SQL apaga registros expirados e não apaga uma pausa sem prazo'
   await backend.accept('evt', { message: 'contexto' }, Date.now());
   await backend.consume(['evt'], 'chat', 'texto', 'lote');
   await backend.setSession('chat', { id: 'sessao', choices: [] });
+  const contactEvent = { channel: 'whatsapp', account: { phone_number_id: '99' }, data: { from: '5521000000001' } };
+  await backend.accept('contact-event', contactEvent, Date.now(), 'whatsapp:99:5521000000001');
+  const contacts = await db.query("select ref, ciphertext from relay_private.records where kind = 'contact'");
+  assert.equal(contacts.rows.length, 1);
+  assert.doesNotMatch(JSON.stringify(contacts.rows), /5521000000001/);
   await backend.setPause('timed', Date.now() + 3600000);
   await backend.setPause('manual', Infinity);
   await db.exec("update relay_private.records set expires_at = clock_timestamp() - interval '1 minute' where ref <> 'manual'");
@@ -286,6 +303,9 @@ test('relay restaura fila e sessões no Postgres e separa WhatsApp de Instagram 
   assert.deepEqual(new Set(outputs.map(item => item.provider)), new Set(['graph.instagram.com', 'graph.facebook.com']));
   assert.ok(outputs.every(call => (call.body.text?.body || call.body.message?.text) === 'Primeiro bloco\n\nSegundo bloco'));
   assert.deepEqual(modelCalls.map(call => call.text).sort(), ['Turno IG', 'Turno WA']);
+  const contacts = await db.query("select ref, ciphertext from relay_private.records where kind = 'contact'");
+  assert.equal(contacts.rows.length, 2, 'o mesmo identificador em canais distintos cria dois contatos');
+  assert.ok(contacts.rows.every(row => !row.ref.includes(sender) && !row.ciphertext.includes(sender)));
   await stop();
   await boot();
 

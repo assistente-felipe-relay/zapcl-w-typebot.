@@ -1,8 +1,9 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { RelayState } from './relay-state.mjs';
 
 const DAY = 86400000;
 const sessionRetention = 30 * DAY;
+const contactRetention = 30 * DAY;
 const pendingRetention = DAY;
 const eventRetention = 7 * DAY;
 
@@ -17,6 +18,7 @@ function copyState(source) {
   state.sessions = new Map(source.sessions);
   state.sessionExpiry = new Map(source.sessionExpiry);
   state.pauses = new Map(source.pauses);
+  state.contacts = new Map(source.contacts);
   return state;
 }
 
@@ -39,6 +41,7 @@ function records(state) {
     const expires = state.sessionExpiry.get(key);
     add('session', key, { value, expires }, expires);
   }
+  for (const [key, contact] of state.contacts) add('contact', key, contact, contact.expires);
   for (const [key, expires] of state.pauses) add('pause', key, Number.isFinite(expires) ? expires : null, expires);
   return result;
 }
@@ -57,7 +60,7 @@ export class SupabaseState {
     this.encryptionKey = createHash('sha256').update('assistente-felipe:supabase:v1\0')
       .update(Buffer.from(encryptionSecret, 'hex')).digest();
     this.log = log;
-    this.state = copyState({ events: [], histories: [], sessions: [], sessionExpiry: [], pauses: [] });
+    this.state = copyState({ events: [], histories: [], sessions: [], sessionExpiry: [], pauses: [], contacts: [] });
     this.ready = false;
     this.closed = false;
     this.tail = Promise.resolve();
@@ -102,13 +105,14 @@ export class SupabaseState {
   }
 
   restore(rows) {
-    const state = copyState({ events: [], histories: [], sessions: [], sessionExpiry: [], pauses: [] });
+    const state = copyState({ events: [], histories: [], sessions: [], sessionExpiry: [], pauses: [], contacts: [] });
     const queued = [];
     for (const row of rows) {
       const { kind, ref } = row;
       const value = this.decrypt(row);
       if (kind === 'event') state.events.set(ref, value);
       if (kind === 'pending') queued.push([ref, value]);
+      if (kind === 'contact') state.contacts.set(ref, value);
       if (kind === 'pause') state.pauses.set(ref, value ?? Infinity);
       if (kind === 'session') {
         state.sessions.set(ref, value.value);
@@ -213,7 +217,23 @@ export class SupabaseState {
     });
   }
 
-  accept(...args) { return this.change(state => state.accept(...args)); }
+  accept(id, event, due, conversation) {
+    return this.change(state => {
+      if (!state.accept(id, event, due)) return false;
+      if (conversation) {
+        const ref = createHmac('sha256', this.encryptionKey).update('contact:').update(conversation).digest('hex');
+        const now = Date.now();
+        state.contacts.set(ref, {
+          channel: event.channel,
+          accountId: String(event.account.phone_number_id),
+          contactId: String(event.data.from),
+          lastSeen: now,
+          expires: now + contactRetention,
+        });
+      }
+      return true;
+    });
+  }
   consume(...args) { return this.change(state => state.consume(...args)); }
   confirmModel(...args) { return this.change(state => state.confirmModel(...args)); }
   recordReply(...args) { return this.change(state => state.recordReply(...args)); }
@@ -252,6 +272,7 @@ export class SupabaseState {
           state.sessionExpiry.delete(key);
         }
       }
+      for (const [key, contact] of state.contacts) if (contact.expires <= now) state.contacts.delete(key);
       for (const [key, expiry] of state.pauses) if (expiry <= now) state.pauses.delete(key);
     });
   }
