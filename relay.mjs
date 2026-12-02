@@ -4,7 +4,8 @@
 
 import { greetingFor, withoutOpeningGreeting } from './daily-greeting.mjs';
 import { geminiAllowsNexusContact, geminiFixture, geminiMediaNote, geminiReply, geminiSocialSilence, loadGeminiPrompt,
-  humanDemandProgress, pendingFromReply, selectGeminiModel, withoutGeminiIntroduction } from './gemini.mjs';
+  applyDemandPlan, humanDemandProgress, pendingFromReply, selectGeminiModel, withoutGeminiIntroduction,
+  withoutGeminiOperationalClaims } from './gemini.mjs';
 import { SupabaseState } from './supabase-state.mjs';
 import { RelayState, acquireWriter, atomicWrite } from './relay-state.mjs';
 import { interpretMedia } from './media.mjs';
@@ -109,6 +110,7 @@ const useGemini = aiProvider === 'gemini';
 const geminiModel = useGemini ? selectGeminiModel(env.GEMINI_MODEL || undefined) : undefined;
 const geminiPromptInStorage = env.GEMINI_PROMPT_STORAGE === 'true';
 const geminiV23 = useGemini && env.GEMINI_V23_ENABLED === 'true';
+const structuredDemands = geminiV23 && env.GEMINI_STRUCTURED_DEMANDS === 'true';
 const geminiV22 = useGemini && (geminiV23 || env.GEMINI_V22_ENABLED === 'true');
 if (useGemini && (!supabaseEnabled || !env.GEMINI_API_KEY?.trim() ||
     (!geminiPromptInStorage && !env.GEMINI_SYSTEM_PROMPT?.trim()) ||
@@ -588,6 +590,7 @@ async function processConversation(key, items, active) {
   let replayed = [];
   let demands;
   let demandUpdate;
+  let demandPlan;
   let socialTurn = false;
   const stale = () => !!pending.get(key)?.items.length;
   async function noteSuperseded() {
@@ -695,6 +698,12 @@ async function processConversation(key, items, active) {
         apiKey: env.GEMINI_API_KEY, prompt, channel, history, text: allText,
         model: geminiModel,
         demands, media,
+        ...(structuredDemands ? { onDemandPlan: plan => { demandPlan = plan; } } : {}),
+        onUsage: usage => {
+          if (usage) log('gemini_token_usage', { ...context,
+            input: usage.promptTokenCount, cached: usage.cachedContentTokenCount || 0,
+            output: usage.candidatesTokenCount });
+        },
         canRetry: () => !blocked() && !stale(),
         onRetry: fields => log('gemini_retry', { ...context, ...fields }),
       });
@@ -794,6 +803,7 @@ async function processConversation(key, items, active) {
     const reason = parsed.reason || (control?.action === 'pause' ? 'typebot_pause_recovered' : undefined);
     let messages = parsed.messages;
     if (geminiV22) messages = messages.map(text => withoutGeminiIntroduction(text, allText, geminiV23)).filter(Boolean);
+    if (structuredDemands) messages = messages.map(withoutGeminiOperationalClaims).filter(Boolean);
     if (geminiV22 && !geminiAllowsNexusContact(allText, history.findLast(turn => turn.reply)?.reply)) {
       const nexusContact = /(?:https?:\/\/)?wa\.me\/5521970617018|(?:\+?55\s*)?\(?21\)?\s*97061[\s-]?7018/iu;
       if (messages.some(text => nexusContact.test(text))) {
@@ -847,7 +857,7 @@ async function processConversation(key, items, active) {
     if (failedMedia && (messages.length || !required)) {
       messages.push('Parte da mídia não pôde ser lida. Pode enviar essa parte por escrito?');
     }
-    if (!messages.length) {
+    if (!messages.length && !(structuredDemands && (demandPlan.askConfirmation || demandPlan.confirmed))) {
       if (['accepted', 'queued'].includes(handoffResult)) {
         return finish('handoff_without_public_reply', { handoffResult });
       }
@@ -857,7 +867,9 @@ async function processConversation(key, items, active) {
     const addAudioHint = hasAudio && !(audioHints.get(key) > Date.now());
     if (addAudioHint) messages.push('Se puder, envie as próximas dúvidas por escrito.');
     if (geminiV22 && control && (!geminiV23 || !socialTurn)) {
-      demandUpdate = pendingFromReply(demands, allText, messages.join('\n'), items.map(eventId), control.category, Date.now(), geminiV23);
+      demandUpdate = structuredDemands
+        ? applyDemandPlan(demands, demandPlan, allText, items.map(eventId))
+        : pendingFromReply(demands, allText, messages.join('\n'), items.map(eventId), control.category, Date.now(), geminiV23);
       const imageEvents = items.filter(item => item.data.media?.some(value => value.type === 'image'));
       if (imageEvents.length && demands?.items.length === 1 &&
           /\b(?:print|foto)\b/iu.test(history.findLast(turn => turn.reply)?.reply || '')) {
@@ -875,7 +887,7 @@ async function processConversation(key, items, active) {
           messages = ['Resumo para o Felipe:\n' + demandUpdate.summary];
         } else if (demandUpdate.awaiting && (demandUpdate.inferred || geminiV23)) {
           const reply = messages.join('\n');
-          const contextText = geminiV23 && !demandUpdate.inferred
+          const contextText = structuredDemands ? reply : geminiV23 && !demandUpdate.inferred
             ? reply.split(/\r?\n(?=\s*1[.)]\s)/u)[0]
             : reply.split(/(?<=[.!?])\s+/u).filter(part => !part.endsWith('?')).join(' ');
           messages = [[contextText, 'Só pra confirmar os pedidos:', demandUpdate.summary,
@@ -885,6 +897,7 @@ async function processConversation(key, items, active) {
           items: demandUpdate.items.length, confirmed: demandUpdate.items.filter(item => item.status === 'confirmed').length });
       }
     }
+    if (!messages.length) messages.push(TURN_RETRY_TEXT);
     stage = 'send';
     const failure = await sendPublic(messages);
     if (!failure && addAudioHint) rememberOnce(audioHints, key, 7 * DAY);
@@ -1620,7 +1633,7 @@ export const server = createServer(async (req, res) => {
           aiProvider,
           ...(useGemini ? { aiModel: geminiModel } : {}),
           ...(useGemini ? { geminiPromptSource: geminiPromptInStorage ? 'supabase' : 'environment' } : {}),
-          ...(useGemini ? { geminiV22, geminiV23 } : {}),
+          ...(useGemini ? { geminiV22, geminiV23, structuredDemands } : {}),
           media: !useGemini && !!env.OPENAI_API_KEY,
           ffmpeg: !!ffmpeg,
           pauseAdmin: !!env.CONVERSATION_ADMIN_TOKEN,

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { geminiAllowsNexusContact, geminiMediaNote, geminiReply, geminiSocialSilence, loadGeminiPrompt,
+import { applyDemandPlan, geminiAllowsNexusContact, geminiMediaNote, geminiReply, geminiSocialSilence, humanDemandProgress, loadGeminiPrompt,
   pendingFromReply, withoutGeminiIntroduction } from '../gemini.mjs';
 
 const input = { apiKey: 'fake-key', prompt: 'Teste fictício', channel: 'whatsapp', history: [], text: 'Teste' };
@@ -25,6 +25,36 @@ function queue(t, responses) {
 
 const fail = (status, retryAfter) => () => new Response(null, {
   status, headers: retryAfter ? { 'Retry-After': retryAfter } : {},
+});
+
+test('plano privado registra pedido isolado independentemente da resposta pública', async t => {
+  const change = { id: '', text: 'Pedir que Felipe verifique se pode participar da reunião', category: 'personal', needsDetails: true };
+  const plan = { changes: [change], askConfirmation: false, confirmed: false };
+  const sample = publicReply => () => Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [{
+    text: JSON.stringify({ decision: { category: 'personal', action: 'reply' }, publicReply, demandPlan: plan }),
+  }] } }] });
+  queue(t, ['Pra qual dia?', 'Pode me contar em que horário?', 'Qual reunião você quis dizer?'].map(sample));
+  for (const [i, text] of ['Avisa do encontro?', 'Se puder, veja com ele sobre a reunião', 'Tenho um pedido pro Felipe'].entries()) {
+    let saved;
+    const bubbles = await geminiReply({ ...input, text, onDemandPlan: value => { saved = applyDemandPlan(undefined, value, text, ['event-' + i]); } });
+    assert.equal(saved.items[0].status, 'awaiting_details');
+    assert.equal(bubbles.length, 2);
+    assert.doesNotMatch(bubbles.join(' '), /demandPlan|needsDetails/);
+  }
+  const first = applyDemandPlan(undefined, plan, input.text, ['evt']);
+  const revise = { changes: [{ ...change, id: first.items[0].id, text: 'Verificar reunião de quinta-feira', needsDetails: false }],
+    askConfirmation: true, confirmed: false };
+  const second = applyDemandPlan(first, revise, 'Quinta-feira', ['evt2']);
+  assert.equal(second.items.length, 1);
+  assert.equal(second.items[0].id, first.items[0].id);
+  assert.equal(second.awaiting, true);
+  const confirm = { changes: [], askConfirmation: false, confirmed: true };
+  assert.equal(applyDemandPlan({ ...second, delivered: true }, confirm, 'Obrigado!', ['evt3']), undefined);
+  const confirmed = applyDemandPlan({ ...second, delivered: true }, confirm, 'Sim, é isso', ['evt4']);
+  assert.equal(confirmed.items[0].status, 'confirmed');
+  assert.equal(humanDemandProgress(confirmed, 'Resolvi tudo', undefined), confirmed);
+  const closed = humanDemandProgress({ ...confirmed, deliveredRef: 'correlation' }, 'Resolvi tudo', 'correlation');
+  assert.equal(closed.items[0].status, 'resolved');
 });
 
 test('V2.2 limita o silêncio, a aceitação de contato e o tratamento de mídia', () => {

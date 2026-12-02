@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { appendFile, readFile } from 'node:fs/promises';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
@@ -420,7 +420,10 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   const unexpected = [];
   const livePrompt = process.env.FELIPE_LIVE_PROMPT;
   const liveKey = process.env.FELIPE_LIVE_GEMINI_KEY;
+  const modules = process.env.FELIPE_LIVE_MODULES
+    ? JSON.parse(await readFile(process.env.FELIPE_LIVE_MODULES, 'utf8')) : undefined;
   let liveCase = false;
+  let providerResult;
   let status = 200;
   let output = {decision: {category: 'support', action: 'reply'}, publicReply: 'Resposta do teste'};
   const http = useFetch(t, async (target, options) => {
@@ -431,10 +434,30 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
         assert.ok(liveKey && livePrompt);
         const body = JSON.parse(options.body);
         assert.equal(body.systemInstruction.parts[0].text, livePrompt);
-        calls.push(JSON.parse(body.contents[0].parts[0].text));
+        const context = JSON.parse(body.contents[0].parts[0].text);
+        calls.push(context);
+        let selected;
+        if (modules) {
+          const words = [context.mensagemAtual, context.historico.at(-1)?.cliente,
+            ...(context.avisosDeMidiaDoCanal || [])].filter(Boolean).join(' ');
+          const tags = [
+            ['lead', /consulta|nutri|emagrec|indica|or[cç]amento|presencial|online|plano|valor|pre[cç]o/iu],
+            ['support', /dieta|almo[cç]o|jantar|arroz|lanch|trein|dor|webdiet|mfit|foto|imagem|exerc[ií]cio/iu],
+            ['finance', /pagamento|paguei|comprovante|cr[eé]dito|pix|custa|pre[cç]o|valor/iu],
+            ['scheduling', /marcar|agenda|hor[aá]rio|quinta|amanh[aã]|nexus|presencial|online/iu],
+            ['personal', /felipe|recado|festa|clube|oi\b|ol[aá]\b|obrigad|chuva|chovendo/iu],
+            ['followup', /janeiro|dezembro|depois|retomar|voltar/iu],
+            ['knowledge', /consult[oó]rio|cl[ií]nica|endere[cç]o|webdiet|mfit|equipe/iu],
+          ].filter(([, pattern]) => pattern.test(words)).map(([tag]) => tag);
+          selected = tags.length ? ['core', ...tags] : ['fallback-integral'];
+          body.systemInstruction.parts[0].text = modules.filter(chunk => !tags.length ||
+            chunk.tags.some(tag => selected.includes(tag))).map(chunk => chunk.text).join('');
+        }
         assert.equal(options.headers['x-goog-api-key'], liveKey);
         assert.match(address.pathname, /gemini-3\.5-flash-lite:/);
-        const result = await http(target, options);
+        const result = await http(target, modules ? { ...options, body: JSON.stringify(body) } : options);
+        const payload = await result.clone().json().catch(() => ({}));
+        providerResult = { status: result.status, usage: payload.usageMetadata, modules: selected };
         console.log('V23_PROVIDER ' + result.status);
         return result;
       }
@@ -489,7 +512,7 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
       object: 'whatsapp_business_account', entry: [{ changes: [{ field: 'messages', value: {
         metadata: { phone_number_id: '99', display_phone_number: '5521998000000' },
         messages: [{ id, from, type, timestamp: Math.floor(Date.now() / 1000),
-          ...(type === 'text' ? { text: { body: text } } : { audio: { id: 'fake-audio' } }) }],
+          ...(type === 'text' ? { text: { body: text } } : { [type]: { id: 'fake-' + type } }) }],
       } }] }],
     } : {
       object: 'instagram', entry: [{ id: '500', messaging: [{
@@ -605,12 +628,13 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   assert.equal(calls.length, v23Calls + 6);
   assert.equal(sends.length, v23Sends + 6);
 
-  const echo = async (id, bodyText) => {
+  const echo = async (id, bodyText, reference) => {
     const body = JSON.stringify({ object: 'whatsapp_business_account', entry: [{ changes: [{
       field: 'smb_message_echoes', value: {
         metadata: { phone_number_id: '99', display_phone_number: '5521998000000' },
         message_echoes: [{ id, from: '5521998000000', to: sender, type: 'text',
-          timestamp: Math.floor(Date.now() / 1000), text: { body: bodyText } }],
+          timestamp: Math.floor(Date.now() / 1000), text: { body: bodyText },
+          ...(reference ? { context: { id: reference } } : {}) }],
       },
     }] }] });
     const mac = createHmac('sha256', appSecret).update(body).digest('hex');
@@ -639,31 +663,67 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   await check.close();
   if (liveKey && livePrompt) {
     liveCase = true;
-    Object.assign(process.env, { GEMINI_SYSTEM_PROMPT: livePrompt, GEMINI_MODEL: 'gemini-3.5-flash-lite', GEMINI_API_KEY: liveKey });
+    Object.assign(process.env, { GEMINI_SYSTEM_PROMPT: livePrompt, GEMINI_MODEL: 'gemini-3.5-flash-lite',
+      GEMINI_API_KEY: liveKey, GEMINI_STRUCTURED_DEMANDS: 'true' });
     const pause = ms => new Promise(resolve => {
       const timer = setInterval(() => { clearInterval(timer); resolve(); }, ms);
     });
-    t.mock.timers.tick(180000);
-    await boot();
-    let index = 0;
-    for (const input of ['Olá, vim por indicação e queria saber como funciona a consulta.',
-      'Quero presencial, mas o orçamento está apertado.',
-      'Vou deixar para depois. Mudando de assunto, você sabe se o Felipe vai à festa fictícia?',
-      'Obrigado pela ajuda!']) {
-      const before = sends.length;
-      if (index) await pause(17000);
-      await post('v23-free-' + index++, '[TESTE GEMINI] ' + input);
-      t.mock.timers.tick(20001);
-      const deadline = performance.now() + 40000;
-      while (sends.length === before && performance.now() < deadline) {
-        await pause(50);
+    const cases = JSON.parse(await readFile(new URL('./fixtures/gemini-conversations.json', import.meta.url), 'utf8'));
+    const selection = process.env.FELIPE_LIVE_SELECTION?.split(',');
+    const artifact = process.env.FELIPE_LIVE_ARTIFACT;
+    let lastRequest = 0;
+    for (const scenario of cases.filter(entry => !selection || selection.includes(entry.id))) {
+      await db.exec('delete from relay_private.records');
+      await boot();
+      const evidence = { scenario: scenario.id, turns: [] };
+      let lastReply = '';
+      let quota = false;
+      for (const [index, spec] of scenario.turns.entries()) {
+        const id = scenario.id + '-' + index;
+        if (spec.restart) {
+          await stop();
+          await boot();
+          evidence.turns.push({ restart: true });
+          continue;
+        }
+        if (spec.human) {
+          const before = sends.length;
+          await echo(id, '[TESTE GEMINI] ' + spec.human, spec.replyToLast ? 'wa-' + sends.length : undefined);
+          evidence.turns.push({ human: spec.human, sends: sends.length - before });
+          t.mock.timers.tick(180000);
+          continue;
+        }
+        const input = typeof spec === 'string' ? spec : spec.media ? '' :
+          new RegExp(spec.if, 'iu').test(lastReply) ? spec.then : spec.else;
+        if (lastRequest) await pause(Math.max(0, Number(process.env.FELIPE_LIVE_PACE || 17000) - (performance.now() - lastRequest)));
+        const before = sends.length;
+        const beforeCalls = calls.length;
+        providerResult = undefined;
+        lastRequest = performance.now();
+        await post(id, spec.media ? '' : '[TESTE GEMINI] ' + input, 'whatsapp', spec.media || 'text');
+        t.mock.timers.tick(20001);
+        const deadline = performance.now() + 40000;
+        while (sends.length === before && performance.now() < deadline) await pause(50);
+        lastReply = sends.length > before ? sends.at(-1) : '';
+        evidence.turns.push({ input, media: spec.media, context: calls.length > beforeCalls ? calls.at(-1) : undefined,
+          response: lastReply, sends: sends.length - before, provider: providerResult });
+        if (providerResult?.status === 429) {
+          quota = true;
+          break;
+        }
       }
-      assert.equal(sends.length, before + 1);
-      console.log('V23_LIVE ' + JSON.stringify({ input, context: calls.at(-1), response: sends.at(-1),
-        sends: sends.length - before }));
+      await stop();
+      const verified = state();
+      await verified.maintain();
+      evidence.persisted = verified.demands(conversation);
+      await verified.close();
+      const serialized = JSON.stringify(evidence);
+      if (artifact) await appendFile(artifact, serialized + '\n', { mode: 0o600 });
+      console.log('LIVE_SCENARIO ' + scenario.id + ' ' + evidence.turns.length + (quota ? ' quota' : ' completo'));
+      if (quota) break;
     }
-    await stop();
     liveCase = false;
+    delete process.env.GEMINI_STRUCTURED_DEMANDS;
   }
   delete process.env.GEMINI_V23_ENABLED;
 

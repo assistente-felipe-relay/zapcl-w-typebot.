@@ -6,6 +6,67 @@ const freeModels = new Set([defaultModel, 'gemini-3.5-flash-lite', 'gemini-3.8-f
 const totalBudgetMs = 30000;
 const maxRetryWaitMs = 3000;
 const categories = ['lead', 'scheduling', 'followup', 'support', 'finance', 'personal'];
+const demandSchema = {
+  type: 'OBJECT', required: ['changes', 'askConfirmation', 'confirmed'],
+  properties: {
+    askConfirmation: { type: 'BOOLEAN' },
+    confirmed: { type: 'BOOLEAN' },
+    changes: { type: 'ARRAY', maxItems: 12, items: {
+      type: 'OBJECT', required: ['id', 'text', 'category', 'needsDetails'],
+      properties: {
+        id: { type: 'STRING' }, text: { type: 'STRING' },
+        category: { type: 'STRING', enum: categories }, needsDetails: { type: 'BOOLEAN' },
+      },
+    } },
+  },
+};
+
+function validDemandPlan(plan, demands) {
+  if (!plan || typeof plan.askConfirmation !== 'boolean' || typeof plan.confirmed !== 'boolean' ||
+      !Array.isArray(plan.changes) || plan.changes.length > 12) return false;
+  const openIds = new Set((demands?.items || [])
+    .filter(item => !['resolved', 'cancelled'].includes(item.status)).map(item => item.id));
+  return plan.changes.every(item => item && typeof item.id === 'string' &&
+    (!item.id || openIds.delete(item.id)) && typeof item.text === 'string' &&
+    item.text.length <= 350 && isPublicText(item.text) &&
+    categories.includes(item.category) && typeof item.needsDetails === 'boolean');
+}
+
+export function applyDemandPlan(previous, plan, text, sourceIds, now = Date.now()) {
+  const items = [...(previous?.items || [])];
+  const affirmative = /^(?:sim|isso(?: mesmo)?|est[aá] certo|correto|confirmo|pode (?:registrar|anotar)|sim[, ]+é isso)(?:[.!\s]*$|[, ]+e também\b)/iu.test(text.trim());
+  const approved = plan.confirmed && affirmative && previous?.awaiting && previous.delivered;
+  const open = item => !['resolved', 'cancelled'].includes(item.status);
+  if (approved) {
+    for (const [index, item] of items.entries()) {
+      if (item.status === 'awaiting_confirmation') items[index] = { ...item, status: 'confirmed', updatedAt: now };
+    }
+  }
+  const normalized = value => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  let changed = false;
+  for (const [position, change] of plan.changes.entries()) {
+    const value = change.text.trim();
+    const found = items.findIndex(item => open(item) && (change.id ? item.id === change.id : normalized(item.text) === normalized(value)));
+    const current = items[found];
+    const status = change.needsDetails ? 'awaiting_details' : 'awaiting_confirmation';
+    if (current?.text === value && (current.status === status || current.status === 'confirmed')) continue;
+    if (!current && items.filter(open).length >= 30) throw failure('gemini_pending_capacity');
+    items[found < 0 ? items.length : found] = {
+      ...current, id: current?.id || sourceIds[0] + ':' + position,
+      text: value, category: change.category, status,
+      sources: [...new Set([...(current?.sources || []), ...sourceIds])].slice(-12),
+      firstSeenAt: current?.firstSeenAt || now, updatedAt: now,
+    };
+    changed = true;
+  }
+  const active = items.filter(open);
+  const awaiting = !!active.length && plan.askConfirmation && active.some(item => item.status === 'awaiting_confirmation') &&
+    active.every(item => item.status !== 'awaiting_details');
+  if (!changed && !approved && !awaiting) return undefined;
+  return { items, summary: active.map((item, i) => (i + 1) + '. ' + item.text).join('\n'),
+    version: (previous?.version || 0) + 1, retainOpen: true, awaiting, delivered: false, updatedAt: now,
+    ...(approved && !changed ? { confirmedAt: now } : {}) };
+}
 export const geminiPromptObject = 'felipe-gemini/prompt.md';
 
 export function geminiSocialSilence(text) {
@@ -94,6 +155,13 @@ export function withoutGeminiIntroduction(reply, input, allowAssistant = false) 
   if (/(?:^|\s)(?:(?:voc[eê]|tu|isso)(?=\s)[^?\n]{0,60}(?:felipe|rob[oô]|assistente|intelig[eê]ncia artificial|ia)(?!\p{L})|quem (?:[eé] )?voc[eê])[^?\n]*\?/iu.test(input)) return reply;
   if (allowAssistant && /^(?:(?:oi|opa|ol[aá]|boa)[!,.:]\s*)?(?:eu\s+)?sou\s+(?:[oa]\s+)?assistente d[eo] felipe\b/iu.test(reply)) return reply;
   return reply.replace(/^(?:(?:oi|opa|ol[aá]|boa)[!,.:]\s*)?(?:eu\s+)?sou\s+(?:(?:o|a|um|uma)\s+)?(?:assistente(?: virtual)?|intelig[eê]ncia artificial|ia|rob[oô]|chatbot)\b[^.!?\n]*[.!?]\s*/iu, '').trim();
+}
+
+export function withoutGeminiOperationalClaims(reply) {
+  return reply.split(/(?<=[.!?])\s+|\n+/u).filter(part =>
+    !/\b(?:anotei|salvei|registrei|ficou anotad[oa]|deixei (?:tudo |isso )?anotad[oa]|ficou registrad[oa])\b/iu.test(part) &&
+    !/\b(?:vou|irei|vamos)\s+(?:perguntar|confirmar|verificar|falar|checar|conferir|combinar|mandar|enviar|avisar|acionar)\b[^.!?\n]{0,75}\b(?:felipe|cl[ií]nica|equipe|recep[çc][ãa]o)\b/iu.test(part)
+  ).join(' ').trim();
 }
 
 export function humanDemandProgress(previous, text, reference, now = Date.now()) {
@@ -189,7 +257,8 @@ async function generate(model, apiKey, body, onRetry, canRetry) {
   }
 }
 
-export async function geminiReply({ apiKey, prompt, channel, history, text, model, onRetry, canRetry, demands, media }) {
+export async function geminiReply({ apiKey, prompt, channel, history, text, model, onRetry, canRetry, demands, media,
+  onDemandPlan, onUsage }) {
   const body = JSON.stringify({
     systemInstruction: { parts: [
       { text: prompt },
@@ -197,14 +266,22 @@ export async function geminiReply({ apiKey, prompt, channel, history, text, mode
         'Retorne apenas JSON no formato {"decision":{"category":"support","action":"reply"},"publicReply":"..."}. ' +
         'Categorias aceitas: ' + categories.join(', ') + '. ' +
         'Use action reply. Escreva uma resposta útil à mensagem atual e não alegue ter executado ações externas.' },
+      ...(onDemandPlan ? [{ text: 'Para este transporte interno, acrescente demandPlan ao objeto (sempre presente). ' +
+        'Registre em changes cada solicitação distinta ainda não resolvida, inclusive recado único, mesmo ao pedir detalhes ou ao responder sem resumo. ' +
+        'Use id vazio para item novo e o id exato para atualizar item conhecido quando houver fato novo ou correção. Nunca repita itens inalterados. ' +
+        'Use texto curto, factual, na terceira pessoa, baseado somente na conversa. Não registre cumprimentos, risadas nem pedidos satisfeitos. ' +
+        'needsDetails indica informação faltante. askConfirmation solicita exibição do resumo por este backend quando todos os itens têm detalhes suficientes. ' +
+        'confirmed só vale se a mensagem atual for aceite explícito de uma pergunta-resumo já entregue. Apenas Felipe pode resolver pendências. ' +
+        'Não diga no publicReply que salvou ou notificou. Não inclua listas de resumo no publicReply: o backend monta a lista após confirmar a escrita.' }] : []),
     ] },
     contents: [{ role: 'user', parts: [{ text: JSON.stringify({
       canal: channel,
       historico: history.map(turn => (turn.humanReply ? { felipe: turn.humanReply } : { cliente: turn.text, ...(turn.reply ? { assistente: turn.reply } : {}) })),
       mensagemAtual: text,
-      ...(demands?.items.length ? { pendencias: demands.items.filter(item => !['resolved', 'cancelled'].includes(item.status)).map(({ text, status, imageReviewNeeded }) => ({
-        texto: text, status, ...(imageReviewNeeded ? { imagemPendenteDeRevisao: true } : {}),
+      ...(demands?.items.length ? { pendencias: demands.items.filter(item => !['resolved', 'cancelled'].includes(item.status)).map(({ id, text, status, imageReviewNeeded }) => ({
+        ...(onDemandPlan ? { id } : {}), texto: text, status, ...(imageReviewNeeded ? { imagemPendenteDeRevisao: true } : {}),
       })) } : {}),
+      ...(onDemandPlan && demands?.awaiting && demands.delivered ? { resumoAguardandoConfirmacao: true } : {}),
       ...(media?.length ? { avisosDeMidiaDoCanal: media } : {}),
     }) }] }],
     generationConfig: {
@@ -212,7 +289,7 @@ export async function geminiReply({ apiKey, prompt, channel, history, text, mode
       maxOutputTokens: 3072,
       responseSchema: {
         type: 'OBJECT',
-        required: ['decision', 'publicReply'],
+        required: ['decision', 'publicReply', ...(onDemandPlan ? ['demandPlan'] : [])],
         properties: {
           decision: {
             type: 'OBJECT',
@@ -223,6 +300,7 @@ export async function geminiReply({ apiKey, prompt, channel, history, text, mode
             },
           },
           publicReply: { type: 'STRING' },
+          ...(onDemandPlan ? { demandPlan: demandSchema } : {}),
         },
       },
     },
@@ -232,6 +310,7 @@ export async function geminiReply({ apiKey, prompt, channel, history, text, mode
   let output;
   try {
     const data = await response.json();
+    onUsage?.(data.usageMetadata);
     const candidate = data.candidates?.[0];
     if (candidate?.finishReason !== 'STOP') throw failure('gemini_incomplete');
     output = JSON.parse(candidate.content.parts.filter(part => !part.thought).map(part => part.text || '').join(''));
@@ -243,5 +322,9 @@ export async function geminiReply({ apiKey, prompt, channel, history, text, mode
       !isPublicText(output.publicReply)) throw failure('gemini_invalid_output');
   const bubbles = ['[[RELAY_V1]]' + JSON.stringify(output.decision), output.publicReply.trim()];
   if (!typebotControls(bubbles, true).control) throw failure('gemini_invalid_output');
+  if (onDemandPlan) {
+    if (!validDemandPlan(output.demandPlan, demands)) throw failure('gemini_invalid_demand_plan');
+    onDemandPlan(output.demandPlan);
+  }
   return bubbles;
 }

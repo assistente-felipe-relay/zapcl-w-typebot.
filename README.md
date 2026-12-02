@@ -147,6 +147,10 @@ O webhook autenticado reconhece `smb_message_echoes` do número em coexistência
 
 `npm test` executa a conversa simulada pelo relay, com Meta fictícia e banco isolado. Para repetir a conversa com o Gemini, injete em memória `FELIPE_LIVE_PROMPT` com o texto V2.3 e `FELIPE_LIVE_GEMINI_KEY` com uma chave de projeto Free já verificada. Execute `node --test --test-name-pattern='Gemini usa' test/supabase-state.test.mjs`. Essa opção espaça as chamadas reais ao Gemini e preserva as simulações de Meta e Postgres.
 
+`GEMINI_STRUCTURED_DEMANDS=true` usa um plano privado na mesma geração Gemini para criar ou atualizar cada solicitação, inclusive rascunhos com detalhes faltantes. Ele nunca segue para a Meta. O relay valida IDs e confirmações, mantém itens anteriores, grava a versão antes da resposta e só publica o resumo após o aceite da escrita. O contrato Typebot e o objeto de prompt ativo permanecem. Para rollback, desative a variável e publique a revisão estável.
+
+Os roteiros de conversas estão em `test/fixtures/gemini-conversations.json`. Na execução opt-in, `FELIPE_LIVE_SELECTION` aceita IDs separados por vírgula, `FELIPE_LIVE_PACE` ajusta a cadência em milissegundos e `FELIPE_LIVE_ARTIFACT` recebe evidências agregadas por cenário. Um 429 encerra a rodada após gravar o progresso. O ensaio modular opcional usa `FELIPE_LIVE_MODULES` e não altera o carregamento em produção.
+
 ## Supabase Free dedicado
 
 O backend Supabase é opcional. Ao configurá-lo, ele substitui os arquivos locais para fila, deduplicação, contatos, histórico, sessões e pausas administrativas. O backend de arquivo permanece disponível para rollback. A instalação mantém os callbacks da Meta, o Instructions e o contrato JSON do Typebot.
