@@ -3,7 +3,7 @@
 // Relay V3 | Node.js 20+
 
 import { greetingFor, withoutOpeningGreeting } from './daily-greeting.mjs';
-import { GEMINI_MODEL, geminiFixture, geminiReply } from './gemini.mjs';
+import { geminiFixture, geminiReply, selectGeminiModel } from './gemini.mjs';
 import { SupabaseState } from './supabase-state.mjs';
 import { RelayState, acquireWriter, atomicWrite } from './relay-state.mjs';
 import { interpretMedia } from './media.mjs';
@@ -105,6 +105,7 @@ const NOTIFICATION_DRY_RUN = env.NOTIFICATION_DRY_RUN !== 'false';
 const aiProvider = env.AI_PROVIDER || 'openai';
 if (!['openai', 'gemini'].includes(aiProvider)) throw new Error('invalid_ai_provider');
 const useGemini = aiProvider === 'gemini';
+const geminiModel = useGemini ? selectGeminiModel(env.GEMINI_MODEL || undefined) : undefined;
 if (useGemini && (!supabaseEnabled || !env.GEMINI_API_KEY?.trim() || !env.GEMINI_SYSTEM_PROMPT?.trim() ||
     ALLOW_ALL || IG_ALLOW_ALL || HANDOFF_ENABLED || !NOTIFICATION_DRY_RUN)) {
   throw new Error('gemini_requires_supabase_test_mode_prompt_and_key');
@@ -662,9 +663,12 @@ async function processConversation(key, items, active) {
       if (blocked() || stale()) return finish(blocked() || 'superseded');
       bubbles = await geminiReply({
         apiKey: env.GEMINI_API_KEY, prompt: env.GEMINI_SYSTEM_PROMPT, channel, history, text: allText,
+        model: geminiModel,
+        canRetry: () => !blocked() && !stale(),
+        onRetry: fields => log('gemini_retry', { ...context, ...fields }),
       });
       if (blocked()) return finish(blocked());
-      log('gemini_processed', { ...context, model: GEMINI_MODEL, latencyMs: Date.now() - started });
+      log('gemini_processed', { ...context, model: geminiModel, latencyMs: Date.now() - started });
     } else {
       stage = 'typebot';
       let previous = sessions.get(sessionKey);
@@ -1516,7 +1520,7 @@ export const server = createServer(async (req, res) => {
           instagramTestOnly: !IG_ALLOW_ALL,
           typebot: !!(TYPEBOT_API && TYPEBOT_ID),
           aiProvider,
-          ...(useGemini ? { aiModel: GEMINI_MODEL } : {}),
+          ...(useGemini ? { aiModel: geminiModel } : {}),
           media: !useGemini && !!env.OPENAI_API_KEY,
           ffmpeg: !!ffmpeg,
           pauseAdmin: !!env.CONVERSATION_ADMIN_TOKEN,
