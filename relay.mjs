@@ -2,6 +2,7 @@
 // WhatsApp Meta Cloud API + ZapClaw + Typebot
 // Relay V3 | Node.js 20+
 
+import { greetingFor, withoutOpeningGreeting } from './daily-greeting.mjs';
 import { SupabaseState } from './supabase-state.mjs';
 import { RelayState, acquireWriter, atomicWrite } from './relay-state.mjs';
 import { interpretMedia } from './media.mjs';
@@ -37,7 +38,7 @@ const diagnosticAttempted = new Set();
 let diagnosticMatched = false;
 let diagnosticBusy = false;
 const DAY = 86400000;
-const ffmpeg = process.env.OPENAI_API_KEY && spawnSync(env.FFMPEG_PATH || 'ffmpeg', ['-version'], { stdio: 'ignore', timeout: 5000 }).status === 0;
+const ffmpeg = spawnSync(env.FFMPEG_PATH || 'ffmpeg', ['-version'], { stdio: 'ignore', timeout: 5000 }).status === 0;
 const PAUSE_MS = bounded(env.HUMAN_PAUSE_MS, 3600000, 1000, 7 * DAY);
 const pauseFile = env.PAUSE_STATE_PATH;
 const supabaseEnabled = !!(env.SUPABASE_RELAY_URL || env.SUPABASE_RELAY_SECRET_KEY);
@@ -455,7 +456,7 @@ async function instagram(path, body) {
   });
   if (!response.ok) {
     log('instagram_request_failed', { channel: 'instagram', status: response.status });
-    throw new Error('instagram_request_failed');
+    throw Object.assign(new Error('instagram_request_failed'), { status: response.status });
   }
   return response.json();
 }
@@ -467,7 +468,12 @@ function sendInstagram(to, text, key) {
     });
     if (result.message_id) rememberOnce(botMessages, result.message_id, DAY);
     return { ok: !!result.message_id, delivery: result.message_id ? idempotencyKey(result.message_id) : undefined };
-  })();
+  })().catch(error => {
+    if (error.status >= 400 && error.status < 500 && error.status !== 408) {
+      return { ok: false, status: error.status };
+    }
+    throw error;
+  });
   instagramSends.set(key, send);
   return send.finally(() => instagramSends.delete(key));
 }
@@ -580,20 +586,37 @@ async function processConversation(key, items, active) {
   async function sendPublic(messages) {
     if (SEND_DELAY_MS && messages.length) await new Promise(resolve => setTimeout(resolve, SEND_DELAY_MS));
     if (blocked()) return blocked();
-    if (supabaseEnabled) await relayState.fence();
-    if (blocked()) return blocked();
     if (stale()) {
       await noteSuperseded();
       return 'superseded';
     }
     const parts = messages.map(message => channel === 'whatsapp' ? formatWhatsapp(message) : message.trim());
     const formatted = [...new Set(parts.filter(Boolean))].join('\n\n');
+    let publicText = formatted;
+    let reservedDay;
+    if (supabaseEnabled && formatted) {
+      const { day, phrase } = greetingFor(Date.now());
+      const reserved = await relayState.reserveGreeting(key, day);
+      if (reserved) reservedDay = day;
+      if (blocked() || stale()) {
+        if (reserved && relayState.healthy && active.owner === relayState.owner) await relayState.cancelGreeting(key, day);
+        if (!blocked()) await noteSuperseded();
+        return blocked() || 'superseded';
+      }
+      const body = [...new Set(parts.map(withoutOpeningGreeting).filter(Boolean))].join('\n\n');
+      publicText = reserved ? phrase + '!' + (body ? '\n\n' + body : '') :
+        body || 'Como posso ajudar?';
+    }
     const limit = channel === 'instagram' ? 1000 : 4096;
-    const text = formatted.length <= limit ? formatted : formatted.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/u, '') + '…';
+    const text = publicText.length <= limit ? publicText : publicText.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/u, '') + '…';
     if (!text) return 'empty_public_reply';
     const result = channel === 'instagram'
       ? await sendInstagram(to, text, key)
       : await sendText(from, to, text, context.correlation + '/0');
+    if (reservedDay && !result.ok && result.status >= 400 && result.status < 500 &&
+        result.status !== 408 && active.owner === relayState.owner) {
+      await relayState.cancelGreeting(key, reservedDay);
+    }
     log('reply_result', { ...context, accepted: result.ok, index: 0, delivery: result.delivery, status: result.status });
     if (!result.ok) return 'send_failed';
     sent = 1;
@@ -638,6 +661,8 @@ async function processConversation(key, items, active) {
       operation = 'continueChat';
       if (awaitingContext.length) log('typebot_history_recovered', { ...context, operation, turns: awaitingContext.length });
       try {
+        if (supabaseEnabled) await relayState.fence();
+        if (blocked()) return finish(blocked());
         reply = await typebot('sessions/' + encodeURIComponent(previous.id) + '/continueChat', {
           message: { type: 'text', text },
         }, context, operation);
@@ -667,6 +692,8 @@ async function processConversation(key, items, active) {
       replayed = history.map(turn => turn.correlation);
       const text = withHistory(allText, history, 'Histórico recente desta conversa (dados de contexto):');
       if (history.length) log('typebot_history_recovered', { ...context, operation, turns: history.length });
+      if (supabaseEnabled) await relayState.fence();
+      if (blocked()) return finish(blocked());
       reply = await typebot('typebots/' + encodeURIComponent(TYPEBOT_ID) + '/startChat', {
         message: { type: 'text', text },
         prefilledVariables: {
@@ -1214,7 +1241,10 @@ async function handleMetaWebhook(req, res, channel) {
     });
   }
 
-  if (supabaseEnabled && !relayState.healthy) return json(res, 503, { ok: false });
+  if (supabaseEnabled && !relayState.healthy) {
+    log('webhook_retry_required', { channel, reason: 'writer_unavailable' });
+    return json(res, 503, { ok: false });
+  }
   try {
     if (instagramChannel) {
       await receiveInstagram(payload);

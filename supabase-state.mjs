@@ -156,7 +156,7 @@ export class SupabaseState {
       const owner = randomUUID();
       let acquired = false;
       try {
-        const leaseUntil = performance.now() + 80000;
+        const leaseUntil = performance.now() + 40000;
         const result = await this.rpc('acquire', { p_owner: owner });
         if (result?.acquired !== true) return;
         acquired = true;
@@ -193,7 +193,7 @@ export class SupabaseState {
     }
     if (!renew && !upserts.length && !deletes.length) return;
     try {
-      const leaseUntil = performance.now() + 80000;
+      const leaseUntil = performance.now() + 40000;
       const written = await this.rpc('write', { p_owner: this.owner, p_upserts: upserts, p_deletes: deletes });
       if (written !== true) throw new Error('writer_lease_lost');
       this.state = next;
@@ -217,13 +217,38 @@ export class SupabaseState {
     });
   }
 
+  contactRef(conversation) {
+    return createHmac('sha256', this.encryptionKey).update('contact:').update(conversation).digest('hex');
+  }
+
+  reserveGreeting(conversation, day) {
+    return this.change(state => {
+      const ref = this.contactRef(conversation);
+      const contact = state.contacts.get(ref);
+      if (!contact || contact.greetedOn === day) return false;
+      state.contacts.set(ref, { ...contact, greetedOn: day });
+      return true;
+    }, true);
+  }
+
+  cancelGreeting(conversation, day) {
+    return this.change(state => {
+      const ref = this.contactRef(conversation);
+      const contact = state.contacts.get(ref);
+      if (contact?.greetedOn !== day) return;
+      const { greetedOn, ...rest } = contact;
+      state.contacts.set(ref, rest);
+    });
+  }
+
   accept(id, event, due, conversation) {
     return this.change(state => {
       if (!state.accept(id, event, due)) return false;
       if (conversation) {
-        const ref = createHmac('sha256', this.encryptionKey).update('contact:').update(conversation).digest('hex');
+        const ref = this.contactRef(conversation);
         const now = Date.now();
         state.contacts.set(ref, {
+          ...state.contacts.get(ref),
           channel: event.channel,
           accountId: String(event.account.phone_number_id),
           contactId: String(event.data.from),

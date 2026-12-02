@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
+import { greetingFor, withoutOpeningGreeting } from '../daily-greeting.mjs';
 import { SupabaseState } from '../supabase-state.mjs';
 
 const url = 'https://relay-test.supabase.co';
@@ -12,6 +13,7 @@ const secretKey = 'sb_secret_test_only';
 const encryptionSecret = '4a'.repeat(32);
 const appSecret = 'fake-webhook-secret';
 const sql = await readFile(new URL('../supabase/migrations/001_relay_state.sql', import.meta.url), 'utf8');
+const recoverySql = await readFile(new URL('../supabase/migrations/004_writer_recovery.sql', import.meta.url), 'utf8');
 const rlsSql = await readFile(new URL('../supabase/migrations/003_contacts_rls.sql', import.meta.url), 'utf8');
 const retentionSql = await readFile(new URL('../supabase/migrations/002_retention.sql', import.meta.url), 'utf8');
 let instance = 0;
@@ -22,6 +24,7 @@ async function database(t) {
   await db.exec('create role anon; create role authenticated; create role service_role bypassrls;');
   await db.exec(sql);
   await db.exec(rlsSql);
+  await db.exec(recoverySql);
   const parameters = {
     acquire: ['p_owner'],
     write: ['p_owner', 'p_upserts', 'p_deletes'],
@@ -59,6 +62,7 @@ test('SQL efetivo isola as credenciais e cerca o escritor anterior mesmo em conc
   useFetch(t, rpc);
   await db.exec(sql);
   await db.exec(rlsSql);
+  await db.exec(recoverySql);
   const flags = await db.query(`select
     has_function_privilege('anon', 'public.felipe_relay_acquire(uuid)', 'execute') as anon_rpc,
     has_function_privilege('authenticated', 'public.felipe_relay_write(uuid,jsonb,jsonb)', 'execute') as auth_rpc,
@@ -83,6 +87,8 @@ test('SQL efetivo isola as credenciais e cerca o escritor anterior mesmo em conc
   const [standby] = candidates.filter(candidate => !candidate.healthy);
   assert.ok(owner);
   assert.ok(standby);
+  const lease = await db.query('select extract(epoch from expires_at - clock_timestamp())::float as seconds from relay_private.writer');
+  assert.ok(lease.rows[0].seconds > 39 && lease.rows[0].seconds <= 45);
   await owner.accept('evt', { message: 'Conteúdo sigiloso fictício' }, Date.now());
   await owner.consume(['evt'], 'chat', 'Histórico fictício do cliente', 'lote');
   await owner.setSession('chat', { id: 'sessao-privada', choices: ['Manhã', 'Tarde'] });
@@ -228,7 +234,7 @@ test('relay restaura fila e sessões no Postgres e separa WhatsApp de Instagram 
     const channel = body.prefilledVariables?.channel || (address.pathname.includes('local-instagram') ? 'instagram' : 'whatsapp');
     return Response.json({
       sessionId: 'local-' + channel, input: { type: 'text input' },
-      messages: ['[[RELAY_V1]]{"category":"lead","action":"reply"}', 'Primeiro bloco', 'Primeiro bloco', 'Segundo bloco']
+      messages: ['[[RELAY_V1]]{"category":"lead","action":"reply"}', 'Boa noite! Primeiro bloco', 'Primeiro bloco', 'Segundo bloco']
         .map(markdown => ({ type: 'text', content: { markdown } })),
     });
   });
@@ -301,7 +307,8 @@ test('relay restaura fila e sessões no Postgres e separa WhatsApp de Instagram 
   t.mock.timers.tick(20001);
   await eventually(() => outputs.length === 2);
   assert.deepEqual(new Set(outputs.map(item => item.provider)), new Set(['graph.instagram.com', 'graph.facebook.com']));
-  assert.ok(outputs.every(call => (call.body.text?.body || call.body.message?.text) === 'Primeiro bloco\n\nSegundo bloco'));
+  const opening = greetingFor(Date.now()).phrase + '!\n\n';
+  assert.ok(outputs.every(call => (call.body.text?.body || call.body.message?.text) === opening + 'Primeiro bloco\n\nSegundo bloco'));
   assert.deepEqual(modelCalls.map(call => call.text).sort(), ['Turno IG', 'Turno WA']);
   const contacts = await db.query("select ref, ciphertext from relay_private.records where kind = 'contact'");
   assert.equal(contacts.rows.length, 2, 'o mesmo identificador em canais distintos cria dois contatos');
@@ -316,6 +323,7 @@ test('relay restaura fila e sessões no Postgres e separa WhatsApp de Instagram 
   t.mock.timers.tick(20001);
   await eventually(() => outputs.length === 4);
   assert.equal(modelCalls.length, 4);
+  assert.ok(outputs.slice(2, 4).every(call => (call.body.text?.body || call.body.message?.text) === 'Primeiro bloco\n\nSegundo bloco'));
   assert.match(modelCalls.find(call => call.text === 'Continuação WA').path, /sessions\/local-whatsapp\/continueChat$/);
   assert.match(modelCalls.find(call => call.text === 'Continuação IG').path, /sessions\/local-instagram\/continueChat$/);
   assert.equal((await admin('instagram', 'pause')).indefinite, true);
@@ -340,4 +348,27 @@ test('relay restaura fila e sessões no Postgres e separa WhatsApp de Instagram 
   assert.equal(transcriptions, 2);
   assert.match(modelCalls.at(-1).text, /Áudio retomado/);
   await stop();
+  t.mock.timers.tick(86400000);
+  await boot();
+  assert.equal(await post('whatsapp', 'standby', 'Não pode confirmar a fila'), 200);
+  t.mock.timers.tick(20001);
+  await eventually(() => outputs.length === 6);
+  assert.equal(outputs.at(-1).body.text.body, greetingFor(Date.now()).phrase + '!\n\nPrimeiro bloco\n\nSegundo bloco');
+  assert.equal(modelCalls.at(-1).text, 'Não pode confirmar a fila');
+  await stop();
+});
+
+test('saudação do dia civil em São Paulo usa os limites 00h, 12h e 18h', () => {
+  const examples = [
+    ['2026-12-01T02:59:59Z', '2026-11-30', 'Boa noite'],
+    ['2026-12-01T03:00:00Z', '2026-12-01', 'Bom dia'],
+    ['2026-12-01T14:59:59Z', '2026-12-01', 'Bom dia'],
+    ['2026-12-01T15:00:00Z', '2026-12-01', 'Boa tarde'],
+    ['2026-12-01T20:59:59Z', '2026-12-01', 'Boa tarde'],
+    ['2026-12-01T21:00:00Z', '2026-12-01', 'Boa noite'],
+  ];
+  for (const [utc, day, phrase] of examples) {
+    assert.deepEqual(greetingFor(Date.parse(utc)), { day, phrase });
+  }
+  assert.equal(withoutOpeningGreeting('Olá, **Boa tarde!** Como posso ajudar?'), 'Como posso ajudar?');
 });
