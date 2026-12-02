@@ -81,7 +81,7 @@ export function pendingFromReply(previous, input, reply, sourceIds, category, no
 }
 
 export function withoutGeminiIntroduction(reply, input) {
-  if (/\b(?:voc[eê]|tu|quem|isso)\b[^?\n]{0,60}\b(?:felipe|rob[oô]|assistente|intelig[eê]ncia artificial|ia)\b[^?\n]*\?/iu.test(input)) return reply;
+  if (/(?:^|\s)(?:(?:voc[eê]|tu|isso)(?=\s)[^?\n]{0,60}(?:felipe|rob[oô]|assistente|intelig[eê]ncia artificial|ia)(?!\p{L})|quem (?:[eé] )?voc[eê])[^?\n]*\?/iu.test(input)) return reply;
   return reply.replace(/^(?:(?:oi|opa|ol[aá]|boa)[!,.:]\s*)?(?:eu\s+)?sou\s+(?:(?:o|a|um|uma)\s+)?(?:assistente(?: virtual)?|intelig[eê]ncia artificial|ia|rob[oô]|chatbot)\b[^.!?\n]*[.!?]\s*/iu, '').trim();
 }
 
