@@ -698,7 +698,10 @@ async function processConversation(key, items, active) {
         apiKey: env.GEMINI_API_KEY, prompt, channel, history, text: allText,
         model: geminiModel,
         demands, media,
-        ...(structuredDemands ? { onDemandPlan: plan => { demandPlan = plan; } } : {}),
+        ...(structuredDemands ? {
+          onDemandPlan: plan => { demandPlan = plan; },
+          onDemandValidation: fields => log('gemini_demand_validation', { ...context, ...fields }),
+        } : {}),
         onUsage: usage => {
           if (usage) log('gemini_token_usage', { ...context,
             input: usage.promptTokenCount, cached: usage.cachedContentTokenCount || 0,
@@ -896,6 +899,9 @@ async function processConversation(key, items, active) {
         log('pending_summary_saved', { ...context, version: demandUpdate.version,
           items: demandUpdate.items.length, confirmed: demandUpdate.items.filter(item => item.status === 'confirmed').length });
       }
+    }
+    if (structuredDemands && demandPlan?.incomplete) {
+      messages.push('Não consegui registrar todos os pedidos deste turno. Pode me dizer quais precisam ficar na lista?');
     }
     if (!messages.length) messages.push(TURN_RETRY_TEXT);
     stage = 'send';

@@ -661,6 +661,31 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   assert.equal(row.expires_at, null);
   assert.doesNotMatch(row.ciphertext, /jantar|lanche/);
   await check.close();
+  process.env.GEMINI_STRUCTURED_DEMANDS = 'true';
+  t.mock.timers.tick(180000);
+  await boot();
+  const priorResolved = demand.items.find(item => item.status === 'resolved');
+  output = { decision: { category: 'personal', action: 'reply' }, publicReply: 'Já avisei o Felipe. Qual dia fica melhor?',
+    demandPlan: { changes: [
+      { id: priorResolved.id, text: 'Reabrir item resolvido', category: 'support', needsDetails: false },
+      { id: '', text: 'Pedir a Felipe que avalie o clube de leitura', category: 'personal', needsDetails: true },
+    ], askConfirmation: true, confirmed: true } };
+  const beforePartial = sends.length;
+  await post('partial-repair', '[TESTE GEMINI] Pergunta ao Felipe se pode ir ao clube de leitura.');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === beforePartial + 1);
+  assert.match(sends.at(-1), /Qual dia fica melhor\?/);
+  assert.match(sends.at(-1), /Não consegui registrar todos/);
+  assert.doesNotMatch(sends.at(-1), /Já avisei|Resumo para o Felipe/);
+  await stop();
+  const repaired = state();
+  await repaired.maintain();
+  const recoveredItems = repaired.demands(conversation).items;
+  assert.equal(recoveredItems.find(item => item.id === priorResolved.id).status, 'resolved');
+  assert.equal(recoveredItems.filter(item => /clube de leitura/.test(item.text)).length, 1);
+  assert.equal(recoveredItems.length, demand.items.length + 1);
+  await repaired.close();
+  delete process.env.GEMINI_STRUCTURED_DEMANDS;
   if (liveKey && livePrompt) {
     liveCase = true;
     Object.assign(process.env, { GEMINI_SYSTEM_PROMPT: livePrompt, GEMINI_MODEL: 'gemini-3.5-flash-lite',

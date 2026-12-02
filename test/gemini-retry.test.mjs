@@ -27,6 +27,53 @@ const fail = (status, retryAfter) => () => new Response(null, {
   status, headers: retryAfter ? { 'Retry-After': retryAfter } : {},
 });
 
+test('preserva resposta e itens válidos, corrige IDs seguros localmente e não consulta novamente', async t => {
+  const item = (id, text) => ({ id, text, category: 'support', needsDetails: false });
+  const changes = [item('almoço-inventado', 'Revisar almoço'), item('jantar-inventado', 'Ajustar jantar'),
+    item('', 'Conferir lanche'), item('', 'conferir lanche.')];
+  const flags = { askConfirmation: true, confirmed: false };
+  const answer = () => Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [{
+    text: JSON.stringify({ decision: { category: 'support', action: 'reply' }, publicReply: 'Posso organizar esses pedidos?',
+      demandPlan: { ...flags, changes } }),
+  }] } }] });
+  const calls = queue(t, [answer]);
+  let plan, report;
+  const bubbles = await geminiReply({ ...input, onDemandPlan: value => { plan = value; },
+    onDemandValidation: value => { report = value; } });
+  assert.equal(calls.length, 1);
+  assert.equal(bubbles[1], 'Posso organizar esses pedidos?');
+  assert.equal(plan.changes.length, 3);
+  assert.ok(plan.changes.every(change => change.id === ''));
+  assert.deepEqual(report.issues, { unknown_id: 2, duplicate_item: 1 });
+});
+
+test('reparo é limitado, mantém itens válidos e bloqueia atualização ambígua e confirmação parcial', async t => {
+  const item = (id, text) => ({ id, text, category: 'support', needsDetails: false });
+  const flags = { askConfirmation: true, confirmed: true };
+  const payload = body => () => Response.json({ candidates: [{ finishReason: 'STOP',
+    content: { parts: [{ text: JSON.stringify(body) }] } }] });
+  const known = { id: 'stored', text: 'Revisar almoço', status: 'confirmed' };
+  const calls = queue(t, [
+    payload({ decision: { category: 'support', action: 'reply' }, publicReply: 'Qual o detalhe do lanche?',
+      demandPlan: { ...flags, changes: [item('stored', 'Texto incorreto'), item('stored', 'Outro texto'),
+        item('', '{texto inválido}'), item('', 'Ajustar jantar')] } }),
+    payload({ ...flags, changes: [item('stored', 'Tentativa de sobrescrever'), item('', 'Conferir lanche')] }),
+  ]);
+  let plan, report;
+  const bubbles = await geminiReply({ ...input, demands: { items: [known] },
+    onDemandPlan: value => { plan = value; }, onDemandValidation: value => { report = value; } });
+  assert.equal(calls.length, 2);
+  assert.doesNotMatch(calls[1].options.body, /\{texto inválido\}/);
+  assert.equal(bubbles[1], 'Qual o detalhe do lanche?');
+  assert.equal(plan.askConfirmation, false);
+  assert.equal(plan.confirmed, false);
+  assert.equal(plan.incomplete, true);
+  assert.equal(report.recovered, 1);
+  assert.deepEqual(report.issues, { duplicate_id_conflict: 2, invalid_text: 1 });
+  assert.deepEqual(applyDemandPlan({ items: [known] }, plan, input.text, ['event']).items.map(x => x.text),
+    ['Revisar almoço', 'Ajustar jantar', 'Conferir lanche']);
+});
+
 test('plano privado registra pedido isolado independentemente da resposta pública', async t => {
   const change = { id: '', text: 'Pedir que Felipe verifique se pode participar da reunião', category: 'personal', needsDetails: true };
   const plan = { changes: [change], askConfirmation: false, confirmed: false };
