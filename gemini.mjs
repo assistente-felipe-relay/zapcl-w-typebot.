@@ -173,12 +173,15 @@ export function humanDemandProgress(previous, text, reference, now = Date.now())
   const open = previous.items.filter(item => !['resolved', 'cancelled'].includes(item.status));
   const all = done && !!reference && reference === previous.deliveredRef &&
     /\b(?:tudo|todos os (?:itens|pedidos))\b/u.test(clean);
+  const topics = ['almoco', 'jantar', 'lanche', 'cafe', 'agachamento', 'treino', 'dieta', 'consulta', 'pagamento', 'webdiet', 'mfit'];
+  const topicsIn = value => topics.filter(word => new RegExp('\\b' + word + '\\b').test(value));
+  const mentioned = new Set(topicsIn(clean));
+  const byItem = new Map(open.map(item => [item.id,
+    topicsIn(item.text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, ''))]));
   const targets = new Set();
-  for (const word of ['almoco', 'jantar', 'lanche', 'cafe', 'agachamento', 'treino', 'dieta', 'consulta', 'pagamento', 'webdiet', 'mfit']) {
-    if (!new RegExp('\\b' + word + '\\b').test(clean)) continue;
-    const matches = open.filter(item => new RegExp('\\b' + word + '\\b')
-      .test(item.text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '')));
-    if (matches.length === 1) targets.add(matches[0].id);
+  for (const [id, subjects] of byItem) {
+    if (subjects.length && subjects.every(word => mentioned.has(word) &&
+        [...byItem.values()].filter(values => values.includes(word)).length === 1)) targets.add(id);
   }
   if (!all && !targets.size) return previous;
   const items = previous.items.map(item => (all && open.includes(item)) || targets.has(item.id)

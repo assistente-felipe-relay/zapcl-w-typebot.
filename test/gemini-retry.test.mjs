@@ -55,6 +55,11 @@ test('plano privado registra pedido isolado independentemente da resposta públi
   assert.equal(humanDemandProgress(confirmed, 'Resolvi tudo', undefined), confirmed);
   const closed = humanDemandProgress({ ...confirmed, deliveredRef: 'correlation' }, 'Resolvi tudo', 'correlation');
   assert.equal(closed.items[0].status, 'resolved');
+  const compound = { ...confirmed, items: [
+    { ...confirmed.items[0], text: 'Revisar almoço, jantar e lanche' },
+  ] };
+  assert.equal(humanDemandProgress(compound, 'Já ajustei almoço e jantar'), compound);
+  assert.equal(humanDemandProgress(compound, 'Já ajustei almoço, jantar e lanche').items[0].status, 'resolved');
 });
 
 test('V2.2 limita o silêncio, a aceitação de contato e o tratamento de mídia', () => {
