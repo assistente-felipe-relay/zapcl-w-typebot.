@@ -8,7 +8,7 @@ export function greetingFor(timestamp) {
   const hour = Number(parts.hour);
   return {
     day: [parts.year, parts.month, parts.day].join('-'),
-    phrase: hour < 12 ? 'Bom dia' : hour < 18 ? 'Boa tarde' : 'Boa noite',
+    phrase: hour < 6 || hour >= 18 ? 'Boa noite' : hour < 12 ? 'Bom dia' : 'Boa tarde',
   };
 }
 

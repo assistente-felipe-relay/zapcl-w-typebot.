@@ -358,10 +358,12 @@ test('relay restaura fila e sessões no Postgres e separa WhatsApp de Instagram 
   await stop();
 });
 
-test('saudação do dia civil em São Paulo usa os limites 00h, 12h e 18h', () => {
+test('saudação do dia civil em São Paulo usa os limites 06h, 12h e 18h', () => {
   const examples = [
     ['2026-12-01T02:59:59Z', '2026-11-30', 'Boa noite'],
-    ['2026-12-01T03:00:00Z', '2026-12-01', 'Bom dia'],
+    ['2026-12-01T03:00:00Z', '2026-12-01', 'Boa noite'],
+    ['2026-12-01T08:59:59Z', '2026-12-01', 'Boa noite'],
+    ['2026-12-01T09:00:00Z', '2026-12-01', 'Bom dia'],
     ['2026-12-01T14:59:59Z', '2026-12-01', 'Bom dia'],
     ['2026-12-01T15:00:00Z', '2026-12-01', 'Boa tarde'],
     ['2026-12-01T20:59:59Z', '2026-12-01', 'Boa tarde'],

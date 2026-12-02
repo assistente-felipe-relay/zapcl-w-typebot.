@@ -50,7 +50,7 @@ async function fixture(t) {
       return send();
     }
     assert.equal(target.hostname, 'typebot.invalid');
-    const request = { path: target.pathname, text: body.message.text };
+    const request = { path: target.pathname, text: body.message.text, recoveryContext: body.prefilledVariables?.relayRecoveryContext };
     calls.push(request);
     const { input, messages } = await model(request);
     return Response.json({
@@ -139,10 +139,24 @@ test('debounce agrupa, ignora reentrega e suprime resposta obsoleta sem chamadas
   assert.deepEqual(f.sends, ['Bloco A\n\nBloco B']);
   assert.equal(f.calls.length, 2);
   assert.match(f.calls[1].path, /\/sessions\/session-mock\/continueChat$/);
-  assert.match(f.calls[1].text, /Primeiro turno.*respostaAnteriorEnviada":false/);
-  assert.match(f.calls[1].text, /Mensagem atual:\nOpções de horário\nE as condições\?$/);
+  assert.equal(f.calls[1].text, 'Opções de horário\nE as condições?');
   assert.ok(f.logs.some(event => event.reason === 'superseded'));
   assert.ok(f.logs.some(event => event.reason === 'duplicate'));
+});
+
+test('preserva pontuação e espaços do cliente e descarta pergunta genérica quando há resposta específica', async t => {
+  const f = await fixture(t);
+  const input = '  O valor inclui retorno?\nQuero saber antes de decidir.  ';
+  f.setModel(() => ({
+    input: { type: 'text input' },
+    messages: [marker, 'Pode me explicar melhor o que você precisa?', 'O plano citado inclui um retorno.'],
+  }));
+  await f.inbound('original', input);
+  await f.tick(20000);
+  await eventually(() => f.sends.length === 1);
+  assert.equal(f.calls[0].text, input);
+  assert.deepEqual(f.sends, ['O plano citado inclui um retorno.']);
+  assert.ok(f.logs.some(event => event.event === 'typebot_generic_clarification' && !event.onlyGeneric));
 });
 
 test('IDs diferentes preservam entradas idênticas e a resposta respeita o limite do canal', async t => {
@@ -189,9 +203,9 @@ test('restaura lote pendente, deduplica após reinício e recupera contexto de s
   await f.tick(20000);
   await eventually(() => f.sends.length === 3);
   assert.match(f.calls[2].path, /\/startChat$/);
-  assert.match(f.calls[2].text, /Prefiro atendimento à tarde/);
-  assert.match(f.calls[2].text, /Qual é o valor/);
-  assert.match(f.calls[2].text, /Mensagem atual:\nPosso agendar sexta\?$/);
+  assert.equal(f.calls[2].text, 'Posso agendar sexta?');
+  assert.match(f.calls[2].recoveryContext, /Prefiro atendimento à tarde/);
+  assert.match(f.calls[2].recoveryContext, /Qual é o valor/);
   await eventually(() => f.logs.filter(event => event.reason === 'reply_sent').length === 3);
   await f.restart();
   await f.inbound('choice', '2');

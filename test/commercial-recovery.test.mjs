@@ -164,9 +164,8 @@ test('55 turnos comerciais preservam a sessão e recuperam falhas no relay', asy
     assert.equal(modelCalls.length, current.invalidSession ? 2 : 1, 'turno ' + turn);
     assert.equal(modelCalls[0].operation, turn === 1 ? 'startChat' : 'continueChat');
     const expectedInput = current.fragments?.join('\n') || text;
-    assert.equal(modelCalls[0].input.split('\n\nMensagem atual:\n').at(-1), expectedInput);
-    if (turn === 18) assert.match(modelCalls[0].input, /E para duas pessoas/);
-    if (turn === 19) assert.equal(modelCalls[0].input, expectedInput, 'o contexto recuperado não é reenviado indefinidamente');
+    assert.equal(modelCalls[0].input, expectedInput);
+    if (current.invalidSession) assert.equal(modelCalls[1].input, expectedInput);
   }
   assert.equal(f.typebot.filter(call => call.operation === 'startChat').length, 2);
   assert.ok(f.wa.every(message => message.to === phone && !/RELAY_V1|texto interno|Encaminhei|Pagamento confirmado/.test(message.text.body)));

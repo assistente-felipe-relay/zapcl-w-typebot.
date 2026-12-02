@@ -171,6 +171,13 @@ test('webhooks simulados preservam WhatsApp e isolam sessões, mídia, duplicata
   await waitFor(() => calls.find(call => call.href.includes('/sessions/session-ig/continueChat')));
   assert.equal(calls.filter(call => call.href.endsWith('/audio/transcriptions')).length, 1);
   await post('/webhook/instagram', ig([igMessage('human-1', 'Atendimento manual', '500', user, { is_echo: true })]));
+  assert.deepEqual(JSON.parse(await readFile(pauseFile, 'utf8')), [], 'um eco humano não pausa o Instagram');
+  await post('/webhook/meta', { object: 'whatsapp_business_account', entry: [{ changes: [{
+    field: 'smb_message_echoes', value: { metadata: { phone_number_id: account }, message_echoes: [{ id: 'wa-human', to: user }] },
+  }] }] });
+  assert.deepEqual(JSON.parse(await readFile(pauseFile, 'utf8')), [], 'um eco humano não pausa o WhatsApp');
+  assert.equal((await post('/admin/conversation', { channel: 'instagram', contact: user, action: 'pause' },
+    { 'x-relay-token': admin })).status, 200);
   const state = JSON.parse(await readFile(pauseFile, 'utf8'));
   assert.equal(state.length, 1);
   assert.match(state[0][0], /^[a-f0-9]{64}$/);
