@@ -262,6 +262,30 @@ export class SupabaseState {
   consume(...args) { return this.change(state => state.consume(...args)); }
   confirmModel(...args) { return this.change(state => state.confirmModel(...args)); }
   recordReply(...args) { return this.change(state => state.recordReply(...args)); }
+  demands(conversation) {
+    const stored = this.state.contacts.get(this.contactRef(conversation))?.demands;
+    if (stored?.updatedAt + contactRetention > Date.now()) return stored;
+  }
+
+  saveDemands(conversation, next) {
+    return this.change(state => {
+      const ref = this.contactRef(conversation);
+      const contact = state.contacts.get(ref);
+      if (!contact) throw storageError();
+      state.contacts.set(ref, { ...contact, demands: next });
+    });
+  }
+
+  markDemandDelivery(conversation, version, awaiting) {
+    return this.change(state => {
+      const ref = this.contactRef(conversation);
+      const contact = state.contacts.get(ref);
+      if (contact?.demands?.version !== version) return;
+      state.contacts.set(ref, {
+        ...contact, demands: { ...contact.demands, awaiting, delivered: true },
+      });
+    });
+  }
   markSuperseded(...args) { return this.change(state => state.markSuperseded(...args)); }
   fence() {
     return this.serialize(() => this.commit(this.state, true));

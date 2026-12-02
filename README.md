@@ -135,6 +135,10 @@ O modelo padrão é `gemini-3.1-flash-lite`. `GEMINI_MODEL` pode selecionar `gem
 
 Os resumos de pendências são respostas visíveis no próprio chat e ficam no histórico criptografado com a mesma retenção dos demais turnos. O Gemini aceita apenas a ação `reply`, com uma das seis categorias do contrato final.
 
+Com `GEMINI_V22_ENABLED=true`, o relay também conserva uma lista versionada de pendências no registro privado e criptografado do contato, por até 30 dias desde a atualização da lista, independente do histórico de 24 horas. Esse registro é isolado por conta, contato e canal. A escrita ocorre antes do envio e a entrega da pergunta de confirmação é registrada após o aceite do provedor. A lista é recuperada pelo Supabase e fornecida ao mesmo modelo no lote seguinte. Ela se baseia no formato numerado de pergunta-resumo e resumo confirmado previsto no prompt, sem acrescentar campos ao contrato de saída.
+
+O texto continua exigindo `[TESTE GEMINI]`. Áudio e imagem de contatos autorizados chegam ao modelo como avisos de modalidade, sem arquivo, legenda ou endereço de mídia. Prints podem ser associados por referência opaca quando existe uma única pendência e a última resposta pediu foto ou print. O arquivo não é preservado. O silêncio interno é restrito a padrões sociais inteiros e explícitos. Nenhum desses comportamentos ativa encaminhamento ou outro envio externo.
+
 ## Supabase Free dedicado
 
 O backend Supabase é opcional. Ao configurá-lo, ele substitui os arquivos locais para fila, deduplicação, contatos, histórico, sessões e pausas administrativas. O backend de arquivo permanece disponível para rollback. A instalação mantém os callbacks da Meta, o Instructions e o contrato JSON do Typebot.

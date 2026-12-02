@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { geminiReply, loadGeminiPrompt } from '../gemini.mjs';
+import { geminiAllowsNexusContact, geminiMediaNote, geminiReply, geminiSocialSilence, loadGeminiPrompt,
+  pendingFromReply } from '../gemini.mjs';
 
 const input = { apiKey: 'fake-key', prompt: 'Teste fictício', channel: 'whatsapp', history: [], text: 'Teste' };
 const ok = () => Response.json({
@@ -24,6 +25,34 @@ function queue(t, responses) {
 
 const fail = (status, retryAfter) => () => new Response(null, {
   status, headers: retryAfter ? { 'Retry-After': retryAfter } : {},
+});
+
+test('V2.2 limita o silêncio, a aceitação de contato e o tratamento de mídia', () => {
+  assert.equal(geminiSocialSilence('Tá chovendo muito aqui na Freguesia'), true);
+  assert.equal(geminiSocialSilence('kkkk'), true);
+  assert.equal(geminiSocialSilence('Tá chovendo. Pode remarcar?'), false);
+  assert.equal(geminiSocialSilence('kkkk estou com falta de ar'), false);
+  assert.equal(geminiAllowsNexusContact('Sim, manda', 'Quer o contato pra ver se rola?'), true);
+  assert.equal(geminiAllowsNexusContact('Sim', 'Quer marcar presencial?'), false);
+  assert.equal(geminiAllowsNexusContact('Me manda o número da Nexus'), true);
+  assert.equal(geminiAllowsNexusContact('Não quero o contato da Nexus'), false);
+  assert.match(geminiMediaNote({ data: { media: [{ type: 'audio', id: 'PRIVATE' }] } }), /por escrito/);
+  assert.doesNotMatch(geminiMediaNote({ data: { media: [{ type: 'image', url: 'PRIVATE' }] } }), /PRIVATE/);
+});
+
+test('V2.2 confirma apenas pergunta entregue e preserva pendências anteriores', () => {
+  const list = '1. Acesso ao aplicativo\n2. Conferir o treino';
+  const summary = 'Resumo para o Felipe:\n' + list;
+  const draft = pendingFromReply(undefined, 'Preciso dessas duas coisas', list + '\nÉ isso?', ['evt-1'], 'support');
+  assert.equal(draft.items.length, 2);
+  assert.equal(pendingFromReply(draft, 'sim', summary, ['evt-2'], 'support'), undefined);
+  const delivered = { ...draft, delivered: true };
+  assert.equal(pendingFromReply(delivered, 'kkkk', summary, ['evt-3'], 'support'), undefined);
+  const confirmed = pendingFromReply(delivered, 'sim, é isso', summary, ['evt-4'], 'support');
+  assert.ok(confirmed.items.every(item => item.status === 'confirmed'));
+  const expanded = pendingFromReply(confirmed, 'Mais uma solicitação', list + '\n3. Verificar pagamento\nÉ isso?', ['evt-5'], 'finance');
+  assert.deepEqual(expanded.items.map(item => item.status), ['confirmed', 'confirmed', 'awaiting_confirmation']);
+  assert.deepEqual(expanded.items.map(item => item.category), ['support', 'support', 'finance']);
 });
 
 test('lê o prompt privado integral, recarrega alterações e sinaliza indisponibilidade', async t => {

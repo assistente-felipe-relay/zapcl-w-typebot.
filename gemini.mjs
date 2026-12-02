@@ -8,6 +8,66 @@ const maxRetryWaitMs = 3000;
 const categories = ['lead', 'scheduling', 'followup', 'support', 'finance', 'personal'];
 export const geminiPromptObject = 'felipe-gemini/prompt.md';
 
+export function geminiSocialSilence(text) {
+  const value = text.trim();
+  return /^(?:k{3,}|h[ae](?:h[ae])+|😂+|🤣+)[.!\s]*$/iu.test(value) ||
+    /^t[aá] chovendo(?: (?:muito|aqui|muito aqui|aqui na freguesia|muito aqui na freguesia))?[.!]?$/iu.test(value);
+}
+
+export function geminiMediaNote(event) {
+  const media = event.data?.media;
+  if (media?.length !== 1) return '';
+  if (media[0].type === 'audio') return 'Chegou um áudio sem transcrição. Peça um resumo por escrito.';
+  if (media[0].type === 'image') return 'Chegou uma imagem sem análise nem cópia acessível confirmada. Reconheça apenas o recebimento e registre a necessidade de revisar a imagem se houver uma pendência correspondente.';
+  return '';
+}
+
+export function geminiAllowsNexusContact(text, lastReply = '') {
+  const request = /\b(?:manda|mande|mandar|passa|passe|passar|envia|envie|enviar|qual(?: é)?|quero(?: receber)?)\b[^?\n]{0,55}\b(?:contato|n[úu]mero|link|whatsapp)\b/iu;
+  const negative = /\b(?:n[ãa]o|nem|dispenso)\b[^.!?\n]{0,45}\b(?:quero|preciso|manda|envia|pode)\b/iu;
+  if (negative.test(text)) return false;
+  if (request.test(text)) return true;
+  const offer = /\bquer\b[^?\n]{0,85}\b(?:contato|n[úu]mero|link|whatsapp)\b[^?\n]*\?/iu;
+  return offer.test(lastReply) && /^(?:sim|pode|manda|claro|quero)(?:[,]?\s+(?:mandar|manda|sim|por favor))?[.!\s]*$/iu.test(text.trim());
+}
+
+function pendingCategory(text, category) {
+  if (/\b(?:pagamento|comprovante|cobran[çc]a|pix)\b/iu.test(text)) return 'finance';
+  if (/\b(?:aplicativo|webdiet|mfit|login|acesso|treino|dieta|peso|agachamento)\b/iu.test(text)) return 'support';
+  if (/\b(?:agenda(?:mento)?|remarca[çc][ãa]o|hor[áa]rio)\b/iu.test(text)) return 'scheduling';
+  return category;
+}
+
+export function pendingFromReply(previous, input, reply, sourceIds, category, now = Date.now()) {
+  const items = [...(previous?.items || [])];
+  const list = reply.split(/\r?\n/u).map(line => /^\s*(\d{1,2})[.)]\s+(.{3,700})$/u.exec(line)).filter(Boolean);
+  const ask = /(?:^|\s)(?:é isso|está certo)\?\s*$/iu.test(reply);
+  const summary = /resumo para o felipe\s*:/iu.test(reply);
+  if ((!ask && !summary) || !list.length || list.length > 30 ||
+      list.some((line, i) => Number(line[1]) !== i + 1)) return undefined;
+  const confirmation = /^(?:(?:sim|isso(?: mesmo)?|ok)[.!\s]*$|sim[ ,]+(?:é|e) isso\b)/iu.test(input.trim());
+  const approved = confirmation && !!previous?.awaiting && !!previous.delivered;
+  if (summary && !approved) return undefined;
+  for (const [index, match] of list.entries()) {
+    const current = items[index];
+    const text = match[2].trim();
+    if (current?.text === text && (!approved || current.status === 'confirmed')) continue;
+    items[index] = {
+      id: current?.id || sourceIds[0] + ':' + index,
+      category: current?.category || pendingCategory(text, category),
+      text,
+      status: approved && (summary || current?.text === text) && current ? 'confirmed' : 'awaiting_confirmation',
+      sources: [...new Set([...(current?.sources || []), ...sourceIds])].slice(-12),
+      firstSeenAt: current?.firstSeenAt || now,
+      updatedAt: now,
+      ...(current?.imageReviewNeeded ? { imageReviewNeeded: true, imageRefs: current.imageRefs } : {}),
+    };
+  }
+  return { items, summary: items.map((item, i) => (i + 1) + '. ' + item.text).join('\n'),
+    version: (previous?.version || 0) + 1, awaiting: ask,
+    delivered: false, updatedAt: now, ...(approved ? { confirmedAt: now } : {}) };
+}
+
 export async function loadGeminiPrompt(url, secretKey) {
   try {
     const base = new URL(url);
@@ -77,7 +137,7 @@ async function generate(model, apiKey, body, onRetry, canRetry) {
   }
 }
 
-export async function geminiReply({ apiKey, prompt, channel, history, text, model, onRetry, canRetry }) {
+export async function geminiReply({ apiKey, prompt, channel, history, text, model, onRetry, canRetry, demands, media }) {
   const body = JSON.stringify({
     systemInstruction: { parts: [
       { text: prompt },
@@ -90,6 +150,10 @@ export async function geminiReply({ apiKey, prompt, channel, history, text, mode
       canal: channel,
       historico: history.map(turn => ({ cliente: turn.text, ...(turn.reply ? { assistente: turn.reply } : {}) })),
       mensagemAtual: text,
+      ...(demands?.items.length ? { pendencias: demands.items.map(({ text, status, imageReviewNeeded }) => ({
+        texto: text, status, ...(imageReviewNeeded ? { imagemPendenteDeRevisao: true } : {}),
+      })) } : {}),
+      ...(media?.length ? { avisosDeMidiaDoCanal: media } : {}),
     }) }] }],
     generationConfig: {
       responseMimeType: 'application/json',

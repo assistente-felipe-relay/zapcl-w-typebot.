@@ -3,7 +3,8 @@
 // Relay V3 | Node.js 20+
 
 import { greetingFor, withoutOpeningGreeting } from './daily-greeting.mjs';
-import { geminiFixture, geminiReply, loadGeminiPrompt, selectGeminiModel } from './gemini.mjs';
+import { geminiAllowsNexusContact, geminiFixture, geminiMediaNote, geminiReply, geminiSocialSilence, loadGeminiPrompt,
+  pendingFromReply, selectGeminiModel } from './gemini.mjs';
 import { SupabaseState } from './supabase-state.mjs';
 import { RelayState, acquireWriter, atomicWrite } from './relay-state.mjs';
 import { interpretMedia } from './media.mjs';
@@ -107,6 +108,7 @@ if (!['openai', 'gemini'].includes(aiProvider)) throw new Error('invalid_ai_prov
 const useGemini = aiProvider === 'gemini';
 const geminiModel = useGemini ? selectGeminiModel(env.GEMINI_MODEL || undefined) : undefined;
 const geminiPromptInStorage = env.GEMINI_PROMPT_STORAGE === 'true';
+const geminiV22 = useGemini && env.GEMINI_V22_ENABLED === 'true';
 if (useGemini && (!supabaseEnabled || !env.GEMINI_API_KEY?.trim() ||
     (!geminiPromptInStorage && !env.GEMINI_SYSTEM_PROMPT?.trim()) ||
     ALLOW_ALL || IG_ALLOW_ALL || HANDOFF_ENABLED || !NOTIFICATION_DRY_RUN)) {
@@ -583,6 +585,8 @@ async function processConversation(key, items, active) {
   let handoffResult;
   let sent = 0;
   let replayed = [];
+  let demands;
+  let demandUpdate;
   const stale = () => !!pending.get(key)?.items.length;
   async function noteSuperseded() {
     try {
@@ -630,6 +634,9 @@ async function processConversation(key, items, active) {
     sent = 1;
     try {
       if (!supabaseEnabled || active.owner === relayState.owner) await relayState.recordReply(sessionKey, context.correlation, text);
+      if (geminiV22 && (demandUpdate || demands?.awaiting)) {
+        await relayState.markDemandDelivery(key, (demandUpdate || demands).version, !!demandUpdate?.awaiting);
+      }
     } catch {
       log('queue_storage_error', { ...context, operation: 'record_reply' });
     }
@@ -639,9 +646,10 @@ async function processConversation(key, items, active) {
     const { blocks, failedMedia, hasAudio } = useGemini
       ? { blocks: items.map(geminiFixture).filter(Boolean), failedMedia: false, hasAudio: false }
       : await collectBatch(items, context, () => !blocked());
+    const media = geminiV22 ? items.map(geminiMediaNote).filter(Boolean) : [];
     if (blocked()) return finish(blocked());
     const allText = blocks.join('\n');
-    if (!allText) return finish('empty_input');
+    if (!allText && !media.length) return finish('empty_input');
     if (stale()) {
       pending.get(key).items.unshift(...items);
       active.requeued = true;
@@ -650,11 +658,13 @@ async function processConversation(key, items, active) {
     const history = relayState.history(sessionKey);
     // Keep a bounded transcript of original text. Media descriptions and voice
     // transcripts are available to the live Typebot session only.
-    const historyText = useGemini ? allText :
+    const historyText = useGemini ? [allText, ...media].filter(Boolean).join('\n') :
       items.map(item => normalizeText(item.data.text?.body)).filter(Boolean).join('\n');
     stage = 'storage';
     await relayState.consume(items.map(eventId), sessionKey, historyText, context.correlation);
     if (blocked()) return finish(blocked());
+    if (geminiV22 && !media.length && geminiSocialSilence(allText)) return finish('social_silence');
+    if (geminiV22) demands = relayState.demands(key);
     let bubbles;
     let choices = [];
     let name = '';
@@ -669,6 +679,7 @@ async function processConversation(key, items, active) {
       bubbles = await geminiReply({
         apiKey: env.GEMINI_API_KEY, prompt, channel, history, text: allText,
         model: geminiModel,
+        demands, media,
         canRetry: () => !blocked() && !stale(),
         onRetry: fields => log('gemini_retry', { ...context, ...fields }),
       });
@@ -767,6 +778,15 @@ async function processConversation(key, items, active) {
     const { control } = parsed;
     const reason = parsed.reason || (control?.action === 'pause' ? 'typebot_pause_recovered' : undefined);
     let messages = parsed.messages;
+    if (geminiV22 && !geminiAllowsNexusContact(allText, history.findLast(turn => turn.reply)?.reply)) {
+      const nexusContact = /(?:https?:\/\/)?wa\.me\/5521970617018|(?:\+?55\s*)?\(?21\)?\s*97061[\s-]?7018/iu;
+      if (messages.some(text => nexusContact.test(text))) {
+        messages = messages.flatMap(text => text.split(/(?<=[.!?])\s+|\n+/u))
+          .filter(part => !nexusContact.test(part));
+        if (!messages.length) messages.push('Quer que eu te mande o contato da Nexus?');
+        log('nexus_contact_suppressed', context);
+      }
+    }
     const generic = /^pode me explicar melhor o que voc[eê] precisa[?!.…]*$/iu;
     const clarified = messages.filter(text => !generic.test(withoutOpeningGreeting(text)));
     if (clarified.length < messages.length) {
@@ -820,6 +840,25 @@ async function processConversation(key, items, active) {
     }
     const addAudioHint = hasAudio && !(audioHints.get(key) > Date.now());
     if (addAudioHint) messages.push('Se puder, envie as próximas dúvidas por escrito.');
+    if (geminiV22 && control) {
+      demandUpdate = pendingFromReply(demands, allText, messages.join('\n'), items.map(eventId), control.category);
+      const imageEvents = items.filter(item => item.data.media?.some(value => value.type === 'image'));
+      if (imageEvents.length && demands?.items.length === 1 &&
+          /\b(?:print|foto)\b/iu.test(history.findLast(turn => turn.reply)?.reply || '')) {
+        demandUpdate ||= { ...demands, version: demands.version + 1, updatedAt: Date.now() };
+        if (demandUpdate.items.length === 1) {
+          const [item] = demandUpdate.items;
+          const imageRefs = [...new Set([...(item.imageRefs || []), ...imageEvents.map(eventId)])].slice(-12);
+          demandUpdate = { ...demandUpdate, items: [{ ...item, imageRefs, imageReviewNeeded: true }] };
+        }
+      }
+      if (demandUpdate) {
+        stage = 'pending_summary';
+        await relayState.saveDemands(key, demandUpdate);
+        log('pending_summary_saved', { ...context, version: demandUpdate.version,
+          items: demandUpdate.items.length, confirmed: demandUpdate.items.filter(item => item.status === 'confirmed').length });
+      }
+    }
     stage = 'send';
     const failure = await sendPublic(messages);
     if (!failure && addAudioHint) rememberOnce(audioHints, key, 7 * DAY);
@@ -875,7 +914,13 @@ async function enqueueIncoming(event, restoredDue) {
   if (isPaused(key)) return skip('paused');
   if (!normalizeText(data.text?.body) && !data.media?.length) return skip('empty_input');
   const fixture = geminiFixture(event);
-  if (useGemini && !fixture) return skip('gemini_fixture_required');
+  const mediaNote = geminiV22 && geminiMediaNote(event);
+  if (useGemini && !fixture && !mediaNote) return skip('gemini_fixture_required');
+  if (mediaNote) {
+    // Store only the type. Captions and provider attachment locators are not used in Gemini mode.
+    data.text = undefined;
+    data.media = data.media.map(({ type }) => ({ type }));
+  }
   if (!useGemini && fixture) return skip('gemini_provider_inactive');
   const due = restoredDue ?? Date.now() + DEBOUNCE_MS;
   const owner = relayState.owner;
@@ -1527,6 +1572,7 @@ export const server = createServer(async (req, res) => {
           aiProvider,
           ...(useGemini ? { aiModel: geminiModel } : {}),
           ...(useGemini ? { geminiPromptSource: geminiPromptInStorage ? 'supabase' : 'environment' } : {}),
+          ...(useGemini ? { geminiV22 } : {}),
           media: !useGemini && !!env.OPENAI_API_KEY,
           ffmpeg: !!ffmpeg,
           pauseAdmin: !!env.CONVERSATION_ADMIN_TOKEN,

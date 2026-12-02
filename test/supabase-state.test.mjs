@@ -57,6 +57,30 @@ function state(overrides = {}) {
   return new SupabaseState({ url, secretKey, encryptionSecret, log: () => {}, ...overrides });
 }
 
+test('pendências V2.2 atravessam reinício além da retenção do histórico e por canal', async t => {
+  const { db, rpc } = await database(t);
+  useFetch(t, rpc);
+  const original = state();
+  const conversation = 'whatsapp:99:fixture';
+  await original.maintain();
+  await original.accept('evt-demand', { channel: 'whatsapp', account: { phone_number_id: '99' },
+    data: { from: 'fixture' } }, Date.now(), conversation);
+  await original.consume(['evt-demand'], 'fixture-history', 'Mensagem fictícia', 'lote-demand');
+  await original.saveDemands(conversation, { version: 1, updatedAt: Date.now() - 2 * 86400000,
+    awaiting: true, delivered: false, items: [{ id: 'evt-demand:0', text: 'Pendência fictícia' }] });
+  await original.markDemandDelivery(conversation, 1, true);
+  await original.close();
+  await db.exec("update relay_private.records set expires_at = now() - interval '1 second' where kind = 'history'");
+  assert.doesNotMatch(JSON.stringify((await db.query("select ciphertext from relay_private.records where kind='contact'")).rows), /Pendência/);
+  const restored = state();
+  await restored.maintain();
+  assert.deepEqual(restored.history('fixture-history'), []);
+  assert.equal(restored.demands(conversation).items[0].text, 'Pendência fictícia');
+  assert.equal(restored.demands(conversation).delivered, true);
+  assert.equal(restored.demands('instagram:99:fixture'), undefined);
+  await restored.close();
+});
+
 test('SQL efetivo isola as credenciais e cerca o escritor anterior mesmo em concorrência', async t => {
   const { db, rpc, expireWriter } = await database(t);
   useFetch(t, rpc);
@@ -509,6 +533,38 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   assert.ok(!sends.some(text => /Confirmação indevida|Pode me explicar melhor/.test(text)));
   assert.deepEqual(unexpected, []);
   await stop();
+
+  process.env.GEMINI_V22_ENABLED = 'true';
+  await boot();
+  const priorCalls = calls.length;
+  const priorSends = sends.length;
+  await post('social', '[TESTE GEMINI] Tá chovendo aqui');
+  t.mock.timers.tick(20001);
+  await eventually(async () => (await db.query("select count(*)::int n from relay_private.records where kind='pending'")).rows[0].n === 0);
+  assert.equal(calls.length, priorCalls);
+  assert.equal(sends.length, priorSends);
+  output = { decision: { category: 'personal', action: 'reply' },
+    publicReply: '1. Conferir presença no encontro fictício.\n2. Conferir empréstimo fictício.\nÉ isso?' };
+  await post('v22-draft', '[TESTE GEMINI] Vai ao encontro fictício? Pode me emprestar um livro?');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === priorSends + 1);
+  await stop();
+  await boot();
+  output = { decision: { category: 'personal', action: 'reply' },
+    publicReply: 'Resumo para o Felipe:\n1. Conferir presença no encontro fictício.\n2. Conferir empréstimo fictício.' };
+  await post('v22-confirm', '[TESTE GEMINI] Sim, é isso');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === priorSends + 2);
+  assert.equal(calls.at(-1).pendencias.length, 2);
+  assert.match(sends.at(-1), /Resumo para o Felipe/);
+  output = { decision: { category: 'support', action: 'reply' }, publicReply: 'Consegue resumir por escrito?' };
+  await post('v22-audio', '', 'whatsapp', 'audio');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === priorSends + 3);
+  assert.match(calls.at(-1).avisosDeMidiaDoCanal[0], /sem transcrição/);
+  assert.doesNotMatch(JSON.stringify(calls.at(-1)), /fake-audio/);
+  await stop();
+  delete process.env.GEMINI_V22_ENABLED;
 
   process.env.ALLOW_ALL_CONTACTS = 'true';
   await assert.rejects(import('../relay.mjs?gemini-unsafe=' + (++instance)), /gemini_requires_supabase_test_mode_prompt_and_key/);
