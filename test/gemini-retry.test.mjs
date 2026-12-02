@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { geminiAllowsNexusContact, geminiMediaNote, geminiReply, geminiSocialSilence, loadGeminiPrompt,
-  pendingFromReply } from '../gemini.mjs';
+  pendingFromReply, withoutGeminiIntroduction } from '../gemini.mjs';
 
 const input = { apiKey: 'fake-key', prompt: 'Teste fictício', channel: 'whatsapp', history: [], text: 'Teste' };
 const ok = () => Response.json({
@@ -38,6 +38,8 @@ test('V2.2 limita o silêncio, a aceitação de contato e o tratamento de mídia
   assert.equal(geminiAllowsNexusContact('Não quero o contato da Nexus'), false);
   assert.match(geminiMediaNote({ data: { media: [{ type: 'audio', id: 'PRIVATE' }] } }), /por escrito/);
   assert.doesNotMatch(geminiMediaNote({ data: { media: [{ type: 'image', url: 'PRIVATE' }] } }), /PRIVATE/);
+  assert.equal(withoutGeminiIntroduction('Opa! Sou assistente do Felipe por aqui. É pra quinta?', 'Vai à festa?'), 'É pra quinta?');
+  assert.equal(withoutGeminiIntroduction('Sou assistente do Felipe.', 'Você é o Felipe?'), 'Sou assistente do Felipe.');
 });
 
 test('V2.2 confirma apenas pergunta entregue e preserva pendências anteriores', () => {
@@ -50,6 +52,13 @@ test('V2.2 confirma apenas pergunta entregue e preserva pendências anteriores',
   assert.equal(pendingFromReply(delivered, 'kkkk', summary, ['evt-3'], 'support'), undefined);
   const confirmed = pendingFromReply(delivered, 'sim, é isso', summary, ['evt-4'], 'support');
   assert.ok(confirmed.items.every(item => item.status === 'confirmed'));
+  assert.equal(pendingFromReply(delivered, 'sim', 'Entendido.', ['evt-4'], 'support').items.length, 2);
+  const inline = pendingFromReply(undefined, 'Vai treinar? Vai à festa? Me empresta 100?',
+    'Deixo na conversa seus três pedidos. É isso?', ['evt-5'], 'personal');
+  assert.equal(inline.items.length, 3);
+  const mixed = pendingFromReply(undefined, 'Treino e dieta não vieram, paguei ontem',
+    'Quer que eu deixe esse pedido resumido para o Felipe?', ['evt-5'], 'support');
+  assert.deepEqual(mixed.items.map(item => item.category), ['support', 'support', 'finance']);
   const expanded = pendingFromReply(confirmed, 'Mais uma solicitação', list + '\n3. Verificar pagamento\nÉ isso?', ['evt-5'], 'finance');
   assert.deepEqual(expanded.items.map(item => item.status), ['confirmed', 'confirmed', 'awaiting_confirmation']);
   assert.deepEqual(expanded.items.map(item => item.category), ['support', 'support', 'finance']);

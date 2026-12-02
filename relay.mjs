@@ -4,7 +4,7 @@
 
 import { greetingFor, withoutOpeningGreeting } from './daily-greeting.mjs';
 import { geminiAllowsNexusContact, geminiFixture, geminiMediaNote, geminiReply, geminiSocialSilence, loadGeminiPrompt,
-  pendingFromReply, selectGeminiModel } from './gemini.mjs';
+  pendingFromReply, selectGeminiModel, withoutGeminiIntroduction } from './gemini.mjs';
 import { SupabaseState } from './supabase-state.mjs';
 import { RelayState, acquireWriter, atomicWrite } from './relay-state.mjs';
 import { interpretMedia } from './media.mjs';
@@ -778,6 +778,7 @@ async function processConversation(key, items, active) {
     const { control } = parsed;
     const reason = parsed.reason || (control?.action === 'pause' ? 'typebot_pause_recovered' : undefined);
     let messages = parsed.messages;
+    if (geminiV22) messages = messages.map(text => withoutGeminiIntroduction(text, allText)).filter(Boolean);
     if (geminiV22 && !geminiAllowsNexusContact(allText, history.findLast(turn => turn.reply)?.reply)) {
       const nexusContact = /(?:https?:\/\/)?wa\.me\/5521970617018|(?:\+?55\s*)?\(?21\)?\s*97061[\s-]?7018/iu;
       if (messages.some(text => nexusContact.test(text))) {
@@ -855,6 +856,13 @@ async function processConversation(key, items, active) {
       if (demandUpdate) {
         stage = 'pending_summary';
         await relayState.saveDemands(key, demandUpdate);
+        if (demandUpdate.confirmedAt && !demandUpdate.awaiting) {
+          messages = ['Resumo para o Felipe:\n' + demandUpdate.summary];
+        } else if (demandUpdate.awaiting && demandUpdate.inferred) {
+          const reply = messages.join('\n');
+          const contextText = reply.split(/(?<=[.!?])\s+/u).filter(part => !part.endsWith('?')).join(' ');
+          messages = [[contextText, 'Só pra confirmar os pedidos:', demandUpdate.summary, 'É isso?'].filter(Boolean).join('\n')];
+        }
         log('pending_summary_saved', { ...context, version: demandUpdate.version,
           items: demandUpdate.items.length, confirmed: demandUpdate.items.filter(item => item.status === 'confirmed').length });
       }
