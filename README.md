@@ -139,6 +139,14 @@ Com `GEMINI_V22_ENABLED=true`, o relay também conserva uma lista versionada de 
 
 O texto continua exigindo `[TESTE GEMINI]`. Áudio e imagem de contatos autorizados chegam ao modelo como avisos de modalidade, sem arquivo, legenda ou endereço de mídia. Prints podem ser associados por referência opaca quando existe uma única pendência e a última resposta pediu foto ou print. O arquivo não é preservado. O silêncio interno é restrito a padrões sociais inteiros e explícitos. Nenhum desses comportamentos ativa encaminhamento ou outro envio externo.
 
+### Homologação V2.3
+
+`GEMINI_V23_ENABLED=true` seleciona `felipe-gemini/prompt-v23.md` quando o prompt vem do Supabase. A V2.2 continua em `prompt.md`. A V2.3 responde turnos sociais e mantém pendências abertas depois de 30 dias. Aceitar a lista confirma apenas seu conteúdo. Áudio isolado recebe pedido de resumo sem chamada ao modelo. Imagens, documentos e vídeos são tratados sem download.
+
+O webhook autenticado reconhece `smb_message_echoes` do número em coexistência para o destinatário da lista de testes. Depois de um eco recente, o relay cede a conversa ao humano por dois minutos. Só ecos de texto com `[TESTE GEMINI]` acrescentam conteúdo fictício ao histórico ou atualizam a lista. Estados explícitos e inequivocamente associados a itens permitem resolução parcial. Resolução total exige referência ao resumo entregue. Ecos jamais entram na fila de geração.
+
+`npm test` executa a conversa simulada pelo relay, com Meta fictícia e banco isolado. Para repetir a conversa com o Gemini, injete em memória `FELIPE_LIVE_PROMPT` com o texto V2.3 e `FELIPE_LIVE_GEMINI_KEY` com uma chave de projeto Free já verificada. Execute `node --test --test-name-pattern='Gemini usa' test/supabase-state.test.mjs`. Essa opção espaça as chamadas reais ao Gemini e preserva as simulações de Meta e Postgres.
+
 ## Supabase Free dedicado
 
 O backend Supabase é opcional. Ao configurá-lo, ele substitui os arquivos locais para fila, deduplicação, contatos, histórico, sessões e pausas administrativas. O backend de arquivo permanece disponível para rollback. A instalação mantém os callbacks da Meta, o Instructions e o contrato JSON do Typebot.

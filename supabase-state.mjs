@@ -22,6 +22,10 @@ function copyState(source) {
   return state;
 }
 
+function retainsOpen(contact) {
+  return contact.demands?.retainOpen && contact.demands.items.some(item => !['resolved', 'cancelled'].includes(item.status));
+}
+
 function records(state) {
   const result = new Map();
   function add(kind, ref, value, expires) {
@@ -41,13 +45,13 @@ function records(state) {
     const expires = state.sessionExpiry.get(key);
     add('session', key, { value, expires }, expires);
   }
-  for (const [key, contact] of state.contacts) add('contact', key, contact, contact.expires);
+  for (const [key, contact] of state.contacts) add('contact', key, contact, retainsOpen(contact) ? undefined : contact.expires);
   for (const [key, expires] of state.pauses) add('pause', key, Number.isFinite(expires) ? expires : null, expires);
   return result;
 }
 
 export class SupabaseState {
-  constructor({ url, secretKey, encryptionSecret, log }) {
+  constructor({ url, secretKey, encryptionSecret, log, keepUnresolved = false }) {
     const endpoint = new URL(url);
     if (endpoint.protocol !== 'https:' || !/^[a-z0-9-]+\.supabase\.co$/.test(endpoint.host) ||
         endpoint.pathname !== '/' || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
@@ -60,6 +64,7 @@ export class SupabaseState {
     this.encryptionKey = createHash('sha256').update('assistente-felipe:supabase:v1\0')
       .update(Buffer.from(encryptionSecret, 'hex')).digest();
     this.log = log;
+    this.keepUnresolved = keepUnresolved;
     this.state = copyState({ events: [], histories: [], sessions: [], sessionExpiry: [], pauses: [], contacts: [] });
     this.ready = false;
     this.closed = false;
@@ -164,6 +169,15 @@ export class SupabaseState {
         this.owner = owner;
         this.leaseUntil = leaseUntil;
         this.ready = true;
+        if (this.keepUnresolved) {
+          const next = copyState(this.state);
+          for (const [key, contact] of next.contacts) {
+            if (contact.demands?.items.length && !contact.demands.retainOpen) {
+              next.contacts.set(key, { ...contact, demands: { ...contact.demands, retainOpen: true } });
+            }
+          }
+          await this.commit(next);
+        }
         this.onAcquired?.();
         this.log('supabase_relay_writer_acquired');
       } catch (error) {
@@ -263,26 +277,50 @@ export class SupabaseState {
   confirmModel(...args) { return this.change(state => state.confirmModel(...args)); }
   recordReply(...args) { return this.change(state => state.recordReply(...args)); }
   demands(conversation) {
-    const stored = this.state.contacts.get(this.contactRef(conversation))?.demands;
-    if (stored?.updatedAt + contactRetention > Date.now()) return stored;
+    const contact = this.state.contacts.get(this.contactRef(conversation));
+    if (contact && (retainsOpen(contact) || contact.demands?.updatedAt + contactRetention > Date.now())) return contact.demands;
+  }
+
+  humanActive(conversation) {
+    return this.state.contacts.get(this.contactRef(conversation))?.humanUntil > Date.now();
+  }
+
+  recordHuman(conversation, sessionKey, id, event, text, update) {
+    return this.change(state => {
+      if (!state.accept(id, event, Date.now())) return false;
+      const key = this.contactRef(conversation);
+      const now = Date.now();
+      const previous = state.contacts.get(key);
+      const contact = { ...previous, channel: 'whatsapp', accountId: String(event.account.phone_number_id),
+        contactId: String(event.data.from), lastSeen: now, expires: now + contactRetention,
+        humanUntil: Math.max(previous?.humanUntil || 0, event.data.timestamp + 120000) };
+      state.consume([id], sessionKey, text ? '[Mensagem manual do Felipe]' : '', id);
+      if (text) {
+        state.updateTurn(sessionKey, id, { humanReply: text.slice(0, 800) });
+        const next = update(previous?.demands);
+        if (next) contact.demands = next;
+      }
+      state.contacts.set(key, contact);
+      return true;
+    });
   }
 
   saveDemands(conversation, next) {
     return this.change(state => {
       const ref = this.contactRef(conversation);
       const contact = state.contacts.get(ref);
-      if (!contact) throw storageError();
+      if (!contact || (next.retainOpen && contact.humanUntil > Date.now())) throw storageError();
       state.contacts.set(ref, { ...contact, demands: next });
     });
   }
 
-  markDemandDelivery(conversation, version, awaiting) {
+  markDemandDelivery(conversation, version, awaiting, deliveredRef) {
     return this.change(state => {
       const ref = this.contactRef(conversation);
       const contact = state.contacts.get(ref);
       if (contact?.demands?.version !== version) return;
       state.contacts.set(ref, {
-        ...contact, demands: { ...contact.demands, awaiting, delivered: true },
+        ...contact, demands: { ...contact.demands, awaiting, delivered: true, ...(deliveredRef ? { deliveredRef } : {}) },
       });
     });
   }
@@ -321,7 +359,7 @@ export class SupabaseState {
           state.sessionExpiry.delete(key);
         }
       }
-      for (const [key, contact] of state.contacts) if (contact.expires <= now) state.contacts.delete(key);
+      for (const [key, contact] of state.contacts) if (contact.expires <= now && !retainsOpen(contact)) state.contacts.delete(key);
       for (const [key, expiry] of state.pauses) if (expiry <= now) state.pauses.delete(key);
     });
   }

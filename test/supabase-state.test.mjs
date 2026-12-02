@@ -418,12 +418,26 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   const calls = [];
   const sends = [];
   const unexpected = [];
+  const livePrompt = process.env.FELIPE_LIVE_PROMPT;
+  const liveKey = process.env.FELIPE_LIVE_GEMINI_KEY;
+  let liveCase = false;
   let status = 200;
   let output = {decision: {category: 'support', action: 'reply'}, publicReply: 'Resposta do teste'};
   const http = useFetch(t, async (target, options) => {
     const address = new URL(target);
     if (address.origin === url) return rpc(target, options);
     if (address.hostname === 'generativelanguage.googleapis.com') {
+      if (liveCase) {
+        assert.ok(liveKey && livePrompt);
+        const body = JSON.parse(options.body);
+        assert.equal(body.systemInstruction.parts[0].text, livePrompt);
+        calls.push(JSON.parse(body.contents[0].parts[0].text));
+        assert.equal(options.headers['x-goog-api-key'], liveKey);
+        assert.match(address.pathname, /gemini-3\.5-flash-lite:/);
+        const result = await http(target, options);
+        console.log('V23_PROVIDER ' + result.status);
+        return result;
+      }
       assert.match(address.pathname, /gemini-3\.1-flash-lite:generateContent$/);
       assert.equal(options.headers['x-goog-api-key'], 'fake-gemini-key');
       assert.equal(address.search, '');
@@ -565,6 +579,93 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   assert.doesNotMatch(JSON.stringify(calls.at(-1)), /fake-audio/);
   await stop();
   delete process.env.GEMINI_V22_ENABLED;
+
+  process.env.GEMINI_V23_ENABLED = 'true';
+  await boot();
+  const v23Sends = sends.length;
+  const v23Calls = calls.length;
+  async function turn(id, input, publicReply, category = 'support') {
+    output = { decision: { category, action: 'reply' }, publicReply };
+    const before = sends.length;
+    await post(id, '[TESTE GEMINI] ' + input);
+    t.mock.timers.tick(20001);
+    await eventually(() => sends.length === before + 1);
+    return sends.at(-1);
+  }
+  await turn('v23-hi', 'Olá', 'Oii, tudo bem?', 'personal');
+  await turn('v23-draft', 'Quero ajustar almoço e jantar',
+    '1. Ajustar o almoço.\n2. Ajustar o jantar.\nÉ isso?');
+  await turn('v23-laugh', 'kkkk', 'Hahaha!', 'personal');
+  await turn('v23-thanks', 'Obrigado', 'Por nada!', 'personal');
+  assert.match(await turn('v23-confirm', 'Sim, é isso', 'Resumo para o Felipe:\n1. Ajustar o almoço.\n2. Ajustar o jantar.'),
+    /almoço[\s\S]*jantar/);
+  const expanded = await turn('v23-expand', 'Também queria rever o lanche',
+    '1. Rever o lanche.\nÉ isso?');
+  assert.match(expanded, /almoço[\s\S]*jantar[\s\S]*lanche/);
+  assert.equal(calls.length, v23Calls + 6);
+  assert.equal(sends.length, v23Sends + 6);
+
+  const echo = async (id, bodyText) => {
+    const body = JSON.stringify({ object: 'whatsapp_business_account', entry: [{ changes: [{
+      field: 'smb_message_echoes', value: {
+        metadata: { phone_number_id: '99', display_phone_number: '5521998000000' },
+        message_echoes: [{ id, from: '5521998000000', to: sender, type: 'text',
+          timestamp: Math.floor(Date.now() / 1000), text: { body: bodyText } }],
+      },
+    }] }] });
+    const mac = createHmac('sha256', appSecret).update(body).digest('hex');
+    const response = await http(base + '/webhook/meta', { method: 'POST', body,
+      headers: { 'x-hub-signature-256': 'sha256=' + mac } });
+    assert.equal(response.status, 200);
+    await response.text();
+  };
+  await echo('v23-manual', '[TESTE GEMINI] Já ajustei o almoço e o jantar');
+  await echo('v23-manual', '[TESTE GEMINI] Já ajustei o almoço e o jantar');
+  await post('v23-held', '[TESTE GEMINI] Recebido');
+  t.mock.timers.tick(20001);
+  await eventually(async () => (await db.query("select count(*)::int n from relay_private.records where kind='pending'")).rows[0].n === 0);
+  assert.equal(calls.length, v23Calls + 6);
+  assert.equal(sends.length, v23Sends + 6);
+  await stop();
+  const check = state();
+  await check.maintain();
+  const conversation = 'whatsapp:99:552198000001';
+  const demand = check.demands(conversation);
+  assert.deepEqual(demand.items.map(item => item.status), ['confirmed', 'confirmed', 'resolved', 'resolved', 'awaiting_confirmation']);
+  const row = (await db.query("select expires_at, ciphertext from relay_private.records where kind='contact' and ref=$1",
+    [check.contactRef(conversation)])).rows[0];
+  assert.equal(row.expires_at, null);
+  assert.doesNotMatch(row.ciphertext, /jantar|lanche/);
+  await check.close();
+  if (liveKey && livePrompt) {
+    liveCase = true;
+    Object.assign(process.env, { GEMINI_SYSTEM_PROMPT: livePrompt, GEMINI_MODEL: 'gemini-3.5-flash-lite', GEMINI_API_KEY: liveKey });
+    const pause = ms => new Promise(resolve => {
+      const timer = setInterval(() => { clearInterval(timer); resolve(); }, ms);
+    });
+    t.mock.timers.tick(180000);
+    await boot();
+    let index = 0;
+    for (const input of ['Olá, vim por indicação e queria saber como funciona a consulta.',
+      'Quero presencial, mas o orçamento está apertado.',
+      'Vou deixar para depois. Mudando de assunto, você sabe se o Felipe vai à festa fictícia?',
+      'Obrigado pela ajuda!']) {
+      const before = sends.length;
+      if (index) await pause(17000);
+      await post('v23-free-' + index++, '[TESTE GEMINI] ' + input);
+      t.mock.timers.tick(20001);
+      const deadline = performance.now() + 40000;
+      while (sends.length === before && performance.now() < deadline) {
+        await pause(50);
+      }
+      assert.equal(sends.length, before + 1);
+      console.log('V23_LIVE ' + JSON.stringify({ input, context: calls.at(-1), response: sends.at(-1),
+        sends: sends.length - before }));
+    }
+    await stop();
+    liveCase = false;
+  }
+  delete process.env.GEMINI_V23_ENABLED;
 
   process.env.ALLOW_ALL_CONTACTS = 'true';
   await assert.rejects(import('../relay.mjs?gemini-unsafe=' + (++instance)), /gemini_requires_supabase_test_mode_prompt_and_key/);

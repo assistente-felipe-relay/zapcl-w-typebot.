@@ -19,6 +19,7 @@ export function geminiMediaNote(event) {
   if (media?.length !== 1) return '';
   if (media[0].type === 'audio') return 'Chegou um áudio sem transcrição. Peça um resumo por escrito.';
   if (media[0].type === 'image') return 'Chegou uma imagem sem análise nem cópia acessível confirmada. Reconheça apenas o recebimento e registre a necessidade de revisar a imagem se houver uma pendência correspondente.';
+  if (['video', 'document', 'file'].includes(media[0].type)) return 'Chegou um vídeo ou documento sem análise. Peça um resumo da dúvida por escrito, sem afirmar que abriu o arquivo.';
   return '';
 }
 
@@ -38,13 +39,13 @@ function pendingCategory(text, category) {
   return category;
 }
 
-export function pendingFromReply(previous, input, reply, sourceIds, category, now = Date.now()) {
-  const items = [...(previous?.items || [])];
+export function pendingFromReply(previous, input, reply, sourceIds, category, now = Date.now(), cumulative = false) {
+  const items = [...(previous?.items || [])].filter(item => !cumulative || !['resolved', 'cancelled'].includes(item.status));
   let list = reply.split(/\r?\n/u).map(line => /^\s*(\d{1,2})[.)]\s+(.{3,700})$/u.exec(line)).filter(Boolean);
   const inferred = !list.length;
-  const ask = /(?:^|[\s,])(?:é isso|está certo|certo)\?\s*$/iu.test(reply) ||
+  const ask = /(?:^|[\s,])(?:é isso|está certo|certo)\?(?:\s*(?:tem|faltou|há)[^?\n]*\?)?\s*$/iu.test(reply) ||
     /\b(?:quer que eu|posso)\s+(?:deixe|deixar)\b[^?\n]*\b(?:resumid[oa]|resumo|anotad[oa])\b[^?\n]*\?\s*$/iu.test(reply);
-  const confirmation = /^(?:(?:sim|isso(?: mesmo)?|ok)[.!\s]*$|sim[ ,]+(?:é|e) isso\b)/iu.test(input.trim());
+  const confirmation = (cumulative ? /^(?:(?:sim|isso(?: mesmo)?|est[aá] certo)[.!\s]*$|sim[ ,]+(?:é|e) isso\b)/iu : /^(?:(?:sim|isso(?: mesmo)?|ok)[.!\s]*$|sim[ ,]+(?:é|e) isso\b)/iu).test(input.trim());
   const approved = confirmation && !!previous?.awaiting && !!previous.delivered;
   const summary = /resumo para o felipe\s*:/iu.test(reply) || (approved && !ask &&
     /^(?:sim|sim,?\s+é isso|isso(?: mesmo)?|ok)[.!\s]*$/iu.test(input.trim()));
@@ -60,12 +61,21 @@ export function pendingFromReply(previous, input, reply, sourceIds, category, no
   }
   if ((!ask && !summary) || !list.length || list.length > 30 ||
       list.some((line, i) => Number(line[1]) !== i + 1 || !isPublicText(line[2]))) return undefined;
-  for (const [index, match] of list.entries()) {
+  const normalize = value => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  if (cumulative && approved) {
+    for (const [index, item] of items.entries()) {
+      if (item.status === 'awaiting_confirmation') items[index] = { ...item, status: 'confirmed', updatedAt: now };
+    }
+  }
+  for (const [position, match] of list.entries()) {
+    const existing = cumulative && !summary ? items.findIndex(item => normalize(item.text) === normalize(match[2])) : position;
+    const index = existing < 0 ? items.length : existing;
+    if (cumulative && index >= 30) continue;
     const current = items[index];
     const text = summary && current ? current.text : match[2].trim();
     if (current?.text === text && (!approved || current.status === 'confirmed')) continue;
     items[index] = {
-      id: current?.id || sourceIds[0] + ':' + index,
+      id: current?.id || sourceIds[0] + ':' + position,
       category: current?.category || pendingCategory(text, category),
       text,
       status: approved && (summary || current?.text === text) && current ? 'confirmed' : 'awaiting_confirmation',
@@ -76,20 +86,45 @@ export function pendingFromReply(previous, input, reply, sourceIds, category, no
     };
   }
   return { items, summary: items.map((item, i) => (i + 1) + '. ' + item.text).join('\n'),
-    version: (previous?.version || 0) + 1, awaiting: ask, inferred,
+    version: (previous?.version || 0) + 1, awaiting: ask, inferred, ...(cumulative ? { retainOpen: true } : {}),
     delivered: false, updatedAt: now, ...(approved ? { confirmedAt: now } : {}) };
 }
 
-export function withoutGeminiIntroduction(reply, input) {
+export function withoutGeminiIntroduction(reply, input, allowAssistant = false) {
   if (/(?:^|\s)(?:(?:voc[eê]|tu|isso)(?=\s)[^?\n]{0,60}(?:felipe|rob[oô]|assistente|intelig[eê]ncia artificial|ia)(?!\p{L})|quem (?:[eé] )?voc[eê])[^?\n]*\?/iu.test(input)) return reply;
+  if (allowAssistant && /^(?:(?:oi|opa|ol[aá]|boa)[!,.:]\s*)?(?:eu\s+)?sou\s+(?:[oa]\s+)?assistente d[eo] felipe\b/iu.test(reply)) return reply;
   return reply.replace(/^(?:(?:oi|opa|ol[aá]|boa)[!,.:]\s*)?(?:eu\s+)?sou\s+(?:(?:o|a|um|uma)\s+)?(?:assistente(?: virtual)?|intelig[eê]ncia artificial|ia|rob[oô]|chatbot)\b[^.!?\n]*[.!?]\s*/iu, '').trim();
 }
 
-export async function loadGeminiPrompt(url, secretKey) {
+export function humanDemandProgress(previous, text, reference, now = Date.now()) {
+  if (!previous?.items.length || !text) return previous;
+  const clean = text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').trim();
+  const done = /^(?:ja )?(?:ajustei|resolvi|corrigi|conclui|finalizei)\b/u.test(clean);
+  const working = /^(?:ja )?(?:estou|to) (?:montando|ajustando|verificando|conferindo)\b/u.test(clean);
+  if ((!done && !working) || /[?]|\b(?:amanha|talvez|acho|mas|ainda nao|nao consegui)\b/u.test(clean)) return previous;
+  const open = previous.items.filter(item => !['resolved', 'cancelled'].includes(item.status));
+  const all = done && !!reference && reference === previous.deliveredRef &&
+    /\b(?:tudo|todos os (?:itens|pedidos))\b/u.test(clean);
+  const targets = new Set();
+  for (const word of ['almoco', 'jantar', 'lanche', 'cafe', 'agachamento', 'treino', 'dieta', 'consulta', 'pagamento', 'webdiet', 'mfit']) {
+    if (!new RegExp('\\b' + word + '\\b').test(clean)) continue;
+    const matches = open.filter(item => new RegExp('\\b' + word + '\\b')
+      .test(item.text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '')));
+    if (matches.length === 1) targets.add(matches[0].id);
+  }
+  if (!all && !targets.size) return previous;
+  const items = previous.items.map(item => (all && open.includes(item)) || targets.has(item.id)
+    ? { ...item, status: done ? 'resolved' : 'in_progress', updatedAt: now } : item);
+  return { ...previous, items, awaiting: false, delivered: false, version: previous.version + 1,
+    summary: items.filter(item => !['resolved', 'cancelled'].includes(item.status)).map((item, i) => (i + 1) + '. ' + item.text).join('\n'),
+    updatedAt: now, retainOpen: true };
+}
+
+export async function loadGeminiPrompt(url, secretKey, v23 = false) {
   try {
     const base = new URL(url);
     if (base.protocol !== 'https:') throw new Error();
-    const path = '/storage/v1/object/authenticated/' + geminiPromptObject;
+    const path = '/storage/v1/object/authenticated/' + (v23 ? 'felipe-gemini/prompt-v23.md' : geminiPromptObject);
     const headers = { apikey: secretKey };
     if (secretKey.startsWith('eyJ')) headers.Authorization = 'Bearer ' + secretKey;
     const response = await fetch(new URL(path, base), {
@@ -165,9 +200,9 @@ export async function geminiReply({ apiKey, prompt, channel, history, text, mode
     ] },
     contents: [{ role: 'user', parts: [{ text: JSON.stringify({
       canal: channel,
-      historico: history.map(turn => ({ cliente: turn.text, ...(turn.reply ? { assistente: turn.reply } : {}) })),
+      historico: history.map(turn => (turn.humanReply ? { felipe: turn.humanReply } : { cliente: turn.text, ...(turn.reply ? { assistente: turn.reply } : {}) })),
       mensagemAtual: text,
-      ...(demands?.items.length ? { pendencias: demands.items.map(({ text, status, imageReviewNeeded }) => ({
+      ...(demands?.items.length ? { pendencias: demands.items.filter(item => !['resolved', 'cancelled'].includes(item.status)).map(({ text, status, imageReviewNeeded }) => ({
         texto: text, status, ...(imageReviewNeeded ? { imagemPendenteDeRevisao: true } : {}),
       })) } : {}),
       ...(media?.length ? { avisosDeMidiaDoCanal: media } : {}),
