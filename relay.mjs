@@ -1412,13 +1412,25 @@ async function receiveWhatsApp(payload) {
           const text = geminiFixture({ data: { type: echo.type, text: echo.text } });
           const reference = echo.context?.id ? idempotencyKey(echo.context.id) : undefined;
           const sessionKey = pauseKey(JSON.stringify(['gemini-fixtures', key]));
+          let statusChanges;
           const seen = await relayState.recordHuman(key, sessionKey, eventId(event), event, text,
-            previous => humanDemandProgress(previous, text, reference));
+            previous => {
+              // Delayed echoes must not act on a summary updated after the human sent the message.
+              if (previous?.updatedAt && timestamp + 1000 < previous.updatedAt) return previous;
+              const next = humanDemandProgress(previous, text, reference, timestamp);
+              if (next !== previous) {
+                statusChanges = { version: next.version,
+                  resolved: next.items.filter((item, index) => item.status === 'resolved' &&
+                    previous.items[index]?.status !== 'resolved').length,
+                  open: next.items.filter(item => !['resolved', 'cancelled'].includes(item.status)).length };
+              }
+              return next;
+            });
           if (seen) {
             const active = processing.get(key);
             if (active && relayState.humanActive(key)) active.cancelled = true;
             log('manual_whatsapp_echo', { conversation: idempotencyKey(key), correlation: idempotencyKey(echo.id),
-              fixture: !!text, type: echo.type });
+              fixture: !!text, type: echo.type, hasReference: !!reference, ...(statusChanges || {}) });
           }
         }
         continue;

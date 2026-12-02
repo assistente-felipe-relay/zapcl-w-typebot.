@@ -239,13 +239,18 @@ export function withoutGeminiOperationalClaims(reply) {
 export function humanDemandProgress(previous, text, reference, now = Date.now()) {
   if (!previous?.items.length || !text) return previous;
   const clean = text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').trim();
-  const done = /^(?:ja )?(?:ajustei|resolvi|corrigi|conclui|finalizei)\b/u.test(clean);
+  const done = /^(?:ja )?(?:ajustei|resolvi|corrigi|conclui|finalizei|emprestei)\b/u.test(clean);
   const working = /^(?:ja )?(?:estou|to) (?:montando|ajustando|verificando|conferindo)\b/u.test(clean);
-  if ((!done && !working) || /[?]|\b(?:amanha|talvez|acho|mas|ainda nao|nao consegui)\b/u.test(clean)) return previous;
+  if ((!done && !working) || /[?]|\b(?:amanha|talvez|acho|mas|ainda|falta|faltou|vou|nao consegui)\b/u.test(clean)) return previous;
   const open = previous.items.filter(item => !['resolved', 'cancelled'].includes(item.status));
-  const all = done && !!reference && reference === previous.deliveredRef &&
+  const matchingSummary = !!reference && reference === previous.deliveredRef && previous.delivered !== false;
+  const unambiguousSingle = !reference && open.length === 1 && open[0].status === 'confirmed' &&
+    previous.delivered === true && !!previous.deliveredRef && !previous.awaiting &&
+    now >= previous.confirmedAt && now - previous.confirmedAt <= 30 * 60000 &&
+    /^(?:ja )?(?:resolvi|conclui|finalizei) tudo(?: que voce pediu)?[.!\s]*$/u.test(clean);
+  const all = done && (matchingSummary || unambiguousSingle) &&
     /\b(?:tudo|todos os (?:itens|pedidos))\b/u.test(clean);
-  const topics = ['almoco', 'jantar', 'lanche', 'cafe', 'agachamento', 'treino', 'dieta', 'consulta', 'pagamento', 'webdiet', 'mfit'];
+  const topics = ['almoco', 'jantar', 'lanche', 'cafe', 'agachamento', 'treino', 'dieta', 'consulta', 'pagamento', 'webdiet', 'mfit', 'livro'];
   const topicsIn = value => topics.filter(word => new RegExp('\\b' + word + '\\b').test(value));
   const mentioned = new Set(topicsIn(clean));
   const byItem = new Map(open.map(item => [item.id,

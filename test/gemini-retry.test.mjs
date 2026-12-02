@@ -27,6 +27,26 @@ const fail = (status, retryAfter) => () => new Response(null, {
   status, headers: retryAfter ? { 'Retry-After': retryAfter } : {},
 });
 
+test('eco sem referência fecha só o único item confirmado de um resumo recente', () => {
+  const now = Date.parse('2026-12-02T21:16:39Z');
+  const book = { id: 'book', text: 'Emprestar um livro', status: 'confirmed' };
+  const prior = { items: [book], summary: '1. Emprestar um livro', confirmedAt: now - 300000,
+    delivered: true, deliveredRef: 'ref', awaiting: false, version: 2 };
+  const text = 'Resolvi tudo que você pediu.';
+  const next = humanDemandProgress(prior, text, undefined, now);
+  assert.equal(next.items[0].status, 'resolved');
+  assert.equal(next.summary, '');
+  assert.equal(next.version, 3);
+  assert.equal(humanDemandProgress(prior, text, 'outra-referencia', now), prior);
+  assert.equal(humanDemandProgress(prior, text, undefined, now + 3600000), prior);
+  const multiple = { ...prior, items: [book, { id: 'meal', text: 'Ajustar jantar', status: 'confirmed' }] };
+  assert.equal(humanDemandProgress(multiple, text, undefined, now), multiple);
+  assert.deepEqual(humanDemandProgress(multiple, text, 'ref', now).items.map(item => item.status), ['resolved', 'resolved']);
+  assert.deepEqual(humanDemandProgress(multiple, 'Já emprestei o livro.', undefined, now).items.map(item => item.status),
+    ['resolved', 'confirmed']);
+  assert.equal(humanDemandProgress(multiple, 'Já emprestei o livro, jantar ainda falta.', undefined, now), multiple);
+});
+
 test('preserva resposta e itens válidos, corrige IDs seguros localmente e não consulta novamente', async t => {
   const item = (id, text) => ({ id, text, category: 'support', needsDetails: false });
   const changes = [item('almoço-inventado', 'Revisar almoço'), item('jantar-inventado', 'Ajustar jantar'),
@@ -100,7 +120,7 @@ test('plano privado registra pedido isolado independentemente da resposta públi
   const confirmed = applyDemandPlan({ ...second, delivered: true }, confirm, 'Sim, é isso', ['evt4']);
   assert.equal(confirmed.items[0].status, 'confirmed');
   assert.equal(humanDemandProgress(confirmed, 'Resolvi tudo', undefined), confirmed);
-  const closed = humanDemandProgress({ ...confirmed, deliveredRef: 'correlation' }, 'Resolvi tudo', 'correlation');
+  const closed = humanDemandProgress({ ...confirmed, delivered: true, deliveredRef: 'correlation' }, 'Resolvi tudo', 'correlation');
   assert.equal(closed.items[0].status, 'resolved');
   const compound = { ...confirmed, items: [
     { ...confirmed.items[0], text: 'Revisar almoço, jantar e lanche' },
