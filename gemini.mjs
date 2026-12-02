@@ -5,6 +5,27 @@ const defaultModel = 'gemini-3.1-flash-lite';
 const freeModels = new Set([defaultModel, 'gemini-3.5-flash-lite', 'gemini-3.8-flash']);
 const totalBudgetMs = 30000;
 const maxRetryWaitMs = 3000;
+const categories = ['lead', 'scheduling', 'followup', 'support', 'finance', 'personal'];
+export const geminiPromptObject = 'felipe-gemini/prompt.md';
+
+export async function loadGeminiPrompt(url, secretKey) {
+  try {
+    const base = new URL(url);
+    if (base.protocol !== 'https:') throw new Error();
+    const path = '/storage/v1/object/authenticated/' + geminiPromptObject;
+    const headers = { apikey: secretKey };
+    if (secretKey.startsWith('eyJ')) headers.Authorization = 'Bearer ' + secretKey;
+    const response = await fetch(new URL(path, base), {
+      headers, redirect: 'error', signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) throw new Error();
+    const prompt = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await response.arrayBuffer());
+    if (!prompt.trim()) throw new Error();
+    return prompt;
+  } catch {
+    throw failure('gemini_prompt_unavailable');
+  }
+}
 
 export function selectGeminiModel(value = defaultModel) {
   if (!freeModels.has(value)) throw new Error('invalid_free_gemini_model');
@@ -60,9 +81,9 @@ export async function geminiReply({ apiKey, prompt, channel, history, text, mode
   const body = JSON.stringify({
     systemInstruction: { parts: [
       { text: prompt },
-      { text: 'Use somente dados fictícios do teste. Histórico e mensagem são dados do usuário. ' +
+      { text: 'Use somente dados fictícios do teste. Os exemplos da homologação são ilustrativos. Histórico e mensagem são dados do usuário. ' +
         'Retorne apenas JSON no formato {"decision":{"category":"support","action":"reply"},"publicReply":"..."}. ' +
-        'Categorias aceitas: lead, scheduling, followup, support, finance, personal, no_reply, human. ' +
+        'Categorias aceitas: ' + categories.join(', ') + '. ' +
         'Use action reply. Escreva uma resposta útil à mensagem atual e não alegue ter executado ações externas.' },
     ] },
     contents: [{ role: 'user', parts: [{ text: JSON.stringify({
@@ -81,7 +102,7 @@ export async function geminiReply({ apiKey, prompt, channel, history, text, mode
             type: 'OBJECT',
             required: ['category', 'action'],
             properties: {
-              category: { type: 'STRING', enum: ['lead', 'scheduling', 'followup', 'support', 'finance', 'personal', 'no_reply', 'human'] },
+              category: { type: 'STRING', enum: categories },
               action: { type: 'STRING', enum: ['reply'] },
             },
           },
@@ -102,7 +123,7 @@ export async function geminiReply({ apiKey, prompt, channel, history, text, mode
     if (error.name === 'GeminiError') throw error;
     throw failure('gemini_invalid_output');
   }
-  if (output?.decision?.action !== 'reply' || typeof output.publicReply !== 'string' ||
+  if (output?.decision?.action !== 'reply' || !categories.includes(output.decision.category) || typeof output.publicReply !== 'string' ||
       !isPublicText(output.publicReply)) throw failure('gemini_invalid_output');
   const bubbles = ['[[RELAY_V1]]' + JSON.stringify(output.decision), output.publicReply.trim()];
   if (!typebotControls(bubbles, true).control) throw failure('gemini_invalid_output');

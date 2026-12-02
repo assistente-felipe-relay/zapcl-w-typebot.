@@ -3,7 +3,7 @@
 // Relay V3 | Node.js 20+
 
 import { greetingFor, withoutOpeningGreeting } from './daily-greeting.mjs';
-import { geminiFixture, geminiReply, selectGeminiModel } from './gemini.mjs';
+import { geminiFixture, geminiReply, loadGeminiPrompt, selectGeminiModel } from './gemini.mjs';
 import { SupabaseState } from './supabase-state.mjs';
 import { RelayState, acquireWriter, atomicWrite } from './relay-state.mjs';
 import { interpretMedia } from './media.mjs';
@@ -106,7 +106,9 @@ const aiProvider = env.AI_PROVIDER || 'openai';
 if (!['openai', 'gemini'].includes(aiProvider)) throw new Error('invalid_ai_provider');
 const useGemini = aiProvider === 'gemini';
 const geminiModel = useGemini ? selectGeminiModel(env.GEMINI_MODEL || undefined) : undefined;
-if (useGemini && (!supabaseEnabled || !env.GEMINI_API_KEY?.trim() || !env.GEMINI_SYSTEM_PROMPT?.trim() ||
+const geminiPromptInStorage = env.GEMINI_PROMPT_STORAGE === 'true';
+if (useGemini && (!supabaseEnabled || !env.GEMINI_API_KEY?.trim() ||
+    (!geminiPromptInStorage && !env.GEMINI_SYSTEM_PROMPT?.trim()) ||
     ALLOW_ALL || IG_ALLOW_ALL || HANDOFF_ENABLED || !NOTIFICATION_DRY_RUN)) {
   throw new Error('gemini_requires_supabase_test_mode_prompt_and_key');
 }
@@ -659,10 +661,13 @@ async function processConversation(key, items, active) {
     let username = '';
     if (useGemini) {
       stage = 'gemini';
+      const prompt = geminiPromptInStorage
+        ? await loadGeminiPrompt(env.SUPABASE_RELAY_URL, env.SUPABASE_RELAY_SECRET_KEY)
+        : env.GEMINI_SYSTEM_PROMPT;
       await relayState.fence();
       if (blocked() || stale()) return finish(blocked() || 'superseded');
       bubbles = await geminiReply({
-        apiKey: env.GEMINI_API_KEY, prompt: env.GEMINI_SYSTEM_PROMPT, channel, history, text: allText,
+        apiKey: env.GEMINI_API_KEY, prompt, channel, history, text: allText,
         model: geminiModel,
         canRetry: () => !blocked() && !stale(),
         onRetry: fields => log('gemini_retry', { ...context, ...fields }),
@@ -1521,6 +1526,7 @@ export const server = createServer(async (req, res) => {
           typebot: !!(TYPEBOT_API && TYPEBOT_ID),
           aiProvider,
           ...(useGemini ? { aiModel: geminiModel } : {}),
+          ...(useGemini ? { geminiPromptSource: geminiPromptInStorage ? 'supabase' : 'environment' } : {}),
           media: !useGemini && !!env.OPENAI_API_KEY,
           ffmpeg: !!ffmpeg,
           pauseAdmin: !!env.CONVERSATION_ADMIN_TOKEN,

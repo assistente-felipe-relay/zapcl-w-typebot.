@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { geminiReply } from '../gemini.mjs';
+import { geminiReply, loadGeminiPrompt } from '../gemini.mjs';
 
 const input = { apiKey: 'fake-key', prompt: 'Teste fictício', channel: 'whatsapp', history: [], text: 'Teste' };
 const ok = () => Response.json({
@@ -24,6 +24,22 @@ function queue(t, responses) {
 
 const fail = (status, retryAfter) => () => new Response(null, {
   status, headers: retryAfter ? { 'Retry-After': retryAfter } : {},
+});
+
+test('lê o prompt privado integral, recarrega alterações e sinaliza indisponibilidade', async t => {
+  const prompt = '\uFEFF' + 'Instruções de teste.\r\n'.repeat(11000) + '\n';
+  const changed = prompt + 'Uma revisão.';
+  const calls = queue(t, [() => new Response(prompt), ok, () => new Response(changed), fail(403)]);
+  const url = 'https://example.test';
+  const read = () => loadGeminiPrompt(url, 'sb_secret_fake');
+  assert.equal(await read(), prompt);
+  await geminiReply({ ...input, prompt });
+  assert.equal(JSON.parse(calls[1].options.body).systemInstruction.parts[0].text, prompt);
+  assert.equal(await read(), changed);
+  await assert.rejects(read(), /gemini_prompt_unavailable/);
+  assert.equal(calls[0].url.href, url + '/storage/v1/object/authenticated/felipe-gemini/prompt.md');
+  assert.equal(calls[0].options.headers.apikey, 'sb_secret_fake');
+  assert.equal(calls[0].options.redirect, 'error');
 });
 
 test('503 tem uma retentativa no mesmo modelo, sem alterar o prompt, o lote ou a chave', async t => {
