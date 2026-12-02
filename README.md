@@ -121,6 +121,16 @@ Em um cliente HTTP local, como o Postman Desktop, use método **POST** e a URL a
 
 ### Limites da versão
 
+## Alternativa temporária de IA com Gemini
+
+O padrão `AI_PROVIDER=openai` mantém o fluxo atual pelo Typebot. A opção `gemini` usa diretamente a API do Google com o modelo `gemini-3.1-flash-lite`, sem modificar o Typebot. A memória Gemini vem do Supabase, usa o mesmo limite de histórico de seis turnos em 24 horas e fica separada do histórico Typebot e dos demais canais e contatos. O caminho Gemini aceita somente texto de teste. A transcrição e a interpretação de mídia pela OpenAI ficam fora desse modo. [Modelo oficial](https://aistudio.google.com/docs/models/gemini-3.1-flash-lite) · [Nível gratuito](https://aistudio.google.com/docs/pricing#gemini-3.1-flash-lite)
+
+1. No [Google AI Studio → API Keys](https://aistudio.google.com/app/apikey), use **Create API key** em um projeto de testes com nível **Free** e faturamento desativado. A cobrança depende do projeto da chave.
+2. No Typebot, abra **Ask Model → Instructions** e copie o texto estático para o Render. Preserve o bloco publicado, o prompt, as variáveis e as credenciais existentes. Use somente instruções sem dados de clientes, credenciais ou informações confidenciais no modo gratuito. Variáveis do Typebot não se expandem nessa cópia. [Termos da API Gemini](https://aistudio.google.com/docs/terms)
+3. Em [Render → Assistente Felipe → Environment](https://dashboard.render.com/), configure `AI_PROVIDER=gemini`, `GEMINI_API_KEY` com a chave do projeto Free e `GEMINI_SYSTEM_PROMPT` com a cópia das instruções. Preserve as variáveis do Supabase, os testadores existentes, `ALLOW_ALL_CONTACTS=false`, `INSTAGRAM_ALLOW_ALL_CONTACTS=false`, `HANDOFF_ENABLED=false`, `NOTIFICATION_DRY_RUN=true` e `DEBOUNCE_MS=20000`. Use **Save only** até autorizar o deploy manual.
+4. Quando autorizado, confirme `integrations.aiProvider: gemini` e `aiModel: gemini-3.1-flash-lite` no health. De um contato permitido, envie apenas texto fictício com o prefixo `[TESTE GEMINI]`, por exemplo `[TESTE GEMINI] Estou simulando um pedido de orçamento de um personagem fictício.` O prefixo é necessário a cada mensagem e é removido antes de enviar ao Google. A integração usa essa marca para selecionar o fluxo, enquanto o testador precisa garantir que o conteúdo seja fictício.
+5. Para voltar ao fluxo anterior, use `AI_PROVIDER=openai` no próximo deploy autorizado. Mensagens de teste marcadas ficam fora da rota OpenAI. Erros de cota, transporte ou JSON inválido no Gemini produzem um aviso de indisponibilidade e um diagnóstico sem conteúdo ou chave nos logs. Nenhum erro aciona fallback automático para Typebot/OpenAI.
+
 ## Supabase Free dedicado
 
 O backend Supabase é opcional. Ao configurá-lo, ele substitui os arquivos locais para fila, deduplicação, contatos, histórico, sessões e pausas administrativas. O backend de arquivo permanece disponível para rollback. A instalação mantém os callbacks da Meta, o Instructions e o contrato JSON do Typebot.

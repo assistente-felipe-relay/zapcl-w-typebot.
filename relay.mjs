@@ -3,6 +3,7 @@
 // Relay V3 | Node.js 20+
 
 import { greetingFor, withoutOpeningGreeting } from './daily-greeting.mjs';
+import { GEMINI_MODEL, geminiFixture, geminiReply } from './gemini.mjs';
 import { SupabaseState } from './supabase-state.mjs';
 import { RelayState, acquireWriter, atomicWrite } from './relay-state.mjs';
 import { interpretMedia } from './media.mjs';
@@ -100,6 +101,14 @@ const CLINIC_PHONE = digits(env.CLINIC_PHONE || '5521970617018');
 const PERSONAL_PHONE = digits(env.PERSONAL_PHONE);
 const HANDOFF_TEST_TO = digits(env.HANDOFF_TEST_TO);
 const NOTIFICATION_DRY_RUN = env.NOTIFICATION_DRY_RUN !== 'false';
+
+const aiProvider = env.AI_PROVIDER || 'openai';
+if (!['openai', 'gemini'].includes(aiProvider)) throw new Error('invalid_ai_provider');
+const useGemini = aiProvider === 'gemini';
+if (useGemini && (!supabaseEnabled || !env.GEMINI_API_KEY?.trim() || !env.GEMINI_SYSTEM_PROMPT?.trim() ||
+    ALLOW_ALL || IG_ALLOW_ALL || HANDOFF_ENABLED || !NOTIFICATION_DRY_RUN)) {
+  throw new Error('gemini_requires_supabase_test_mode_prompt_and_key');
+}
 
 const destinations = {
   commercial: digits(env.COMMERCIAL_HANDOFF_PHONE) || CLINIC_PHONE,
@@ -505,6 +514,7 @@ async function collectBatch(items, context, canSend) {
   return { blocks, failedMedia, hasAudio };
 }
 
+const AI_UNAVAILABLE_TEXT = 'O serviço de IA está temporariamente indisponível. Tente novamente mais tarde.';
 const TURN_RETRY_TEXT = 'Tive uma dificuldade para responder agora. Pode reenviar sua última mensagem?';
 const HANDOFF_UNAVAILABLE_TEXT = 'Neste momento, não consegui concluir o encaminhamento. Posso continuar ajudando por aqui?';
 
@@ -543,7 +553,9 @@ async function processConversation(key, items, active) {
     correlation: idempotencyKey(key + '/' + items.map(x => x.data.message_id).join('/')),
     conversation: idempotencyKey(key),
   };
-  const sessionKey = pauseKey(JSON.stringify(['typebot', TYPEBOT_API, TYPEBOT_ID, key]));
+  // The free provider only receives the history collected in its own fixture mode.
+  const sessionKey = pauseKey(JSON.stringify(useGemini
+    ? ['gemini-fixtures', key] : ['typebot', TYPEBOT_API, TYPEBOT_ID, key]));
   const started = Date.now();
   const finish = (reason, fields = {}) => log('conversation_outcome', {
     ...context, reason, latencyMs: Date.now() - started, ...fields,
@@ -621,7 +633,9 @@ async function processConversation(key, items, active) {
   }
 
   try {
-    const { blocks, failedMedia, hasAudio } = await collectBatch(items, context, () => !blocked());
+    const { blocks, failedMedia, hasAudio } = useGemini
+      ? { blocks: items.map(geminiFixture).filter(Boolean), failedMedia: false, hasAudio: false }
+      : await collectBatch(items, context, () => !blocked());
     if (blocked()) return finish(blocked());
     const allText = blocks.join('\n');
     if (!allText) return finish('empty_input');
@@ -633,84 +647,100 @@ async function processConversation(key, items, active) {
     const history = relayState.history(sessionKey);
     // Keep a bounded transcript of original text. Media descriptions and voice
     // transcripts are available to the live Typebot session only.
-    const historyText = items.map(item => normalizeText(item.data.text?.body)).filter(Boolean).join('\n');
+    const historyText = useGemini ? allText :
+      items.map(item => normalizeText(item.data.text?.body)).filter(Boolean).join('\n');
     stage = 'storage';
     await relayState.consume(items.map(eventId), sessionKey, historyText, context.correlation);
     if (blocked()) return finish(blocked());
-    stage = 'typebot';
-    let previous = sessions.get(sessionKey);
-    if (!durableSessions && previous?.until <= Date.now()) {
-      await setSession(sessionKey);
-      previous = undefined;
-    }
-    let reply;
-    if (previous) {
-      const choice = previous.choices.find((text, index) =>
-        allText === String(index + 1) || allText.toLowerCase() === text.toLowerCase());
-      const text = choice || allText;
-      operation = 'continueChat';
-      try {
-        if (supabaseEnabled) await relayState.fence();
-        if (blocked()) return finish(blocked());
-        reply = await typebot('sessions/' + encodeURIComponent(previous.id) + '/continueChat', {
-          message: { type: 'text', text },
-        }, context, operation);
-      } catch (error) {
-        if (error.message !== 'typebot_404') throw error;
-        log('typebot_session_reset', { ...context, reason: 'session_not_found' });
+    let bubbles;
+    let choices = [];
+    let name = '';
+    let username = '';
+    if (useGemini) {
+      stage = 'gemini';
+      await relayState.fence();
+      if (blocked() || stale()) return finish(blocked() || 'superseded');
+      bubbles = await geminiReply({
+        apiKey: env.GEMINI_API_KEY, prompt: env.GEMINI_SYSTEM_PROMPT, channel, history, text: allText,
+      });
+      if (blocked()) return finish(blocked());
+      log('gemini_processed', { ...context, model: GEMINI_MODEL, latencyMs: Date.now() - started });
+    } else {
+      stage = 'typebot';
+      let previous = sessions.get(sessionKey);
+      if (!durableSessions && previous?.until <= Date.now()) {
         await setSession(sessionKey);
         previous = undefined;
       }
-    }
+      let reply;
+      if (previous) {
+        const choice = previous.choices.find((text, index) =>
+          allText === String(index + 1) || allText.toLowerCase() === text.toLowerCase());
+        const text = choice || allText;
+        operation = 'continueChat';
+        try {
+          if (supabaseEnabled) await relayState.fence();
+          if (blocked()) return finish(blocked());
+          reply = await typebot('sessions/' + encodeURIComponent(previous.id) + '/continueChat', {
+            message: { type: 'text', text },
+          }, context, operation);
+        } catch (error) {
+          if (error.message !== 'typebot_404') throw error;
+          log('typebot_session_reset', { ...context, reason: 'session_not_found' });
+          await setSession(sessionKey);
+          previous = undefined;
+        }
+      }
 
-    let name = items.findLast(item => item.data.contact_name)?.data.contact_name || previous?.name || '';
-    let username = previous?.username || '';
-    if (!reply) {
-      if (channel === 'instagram') {
-        const profile = await instagram(encodeURIComponent(to) + '?fields=name,username').catch(() => ({}));
-        name = profile.name || profile.username || '';
-        username = profile.username || '';
+      name = items.findLast(item => item.data.contact_name)?.data.contact_name || previous?.name || '';
+      username = previous?.username || '';
+      if (!reply) {
+        if (channel === 'instagram') {
+          const profile = await instagram(encodeURIComponent(to) + '?fields=name,username').catch(() => ({}));
+          name = profile.name || profile.username || '';
+          username = profile.username || '';
+        }
+        if (blocked()) return finish(blocked());
+        if (stale()) {
+          // The first request may have returned 404. Its input remains in
+          // recovery history for the newer batch.
+          return finish('superseded');
+        }
+        operation = 'startChat';
+        replayed = history.map(turn => turn.correlation);
+        const recoveryContext = formatRecoveryContext(history);
+        if (history.length) log('typebot_history_recovered', { ...context, operation, turns: history.length });
+        if (supabaseEnabled) await relayState.fence();
+        if (blocked()) return finish(blocked());
+        reply = await typebot('typebots/' + encodeURIComponent(TYPEBOT_ID) + '/startChat', {
+          message: { type: 'text', text: allText },
+          prefilledVariables: {
+            relayRecoveryContext: recoveryContext,
+            name, phone: channel === 'whatsapp' ? to : '', channel, username,
+            contactId: to, professionalWhatsapp: 'https://wa.me/5521982995951',
+          },
+        }, context, operation);
       }
-      if (blocked()) return finish(blocked());
-      if (stale()) {
-        // The first request may have returned 404. Its input remains in
-        // recovery history for the newer batch.
-        return finish('superseded');
+      if (!reply || typeof reply !== 'object' || Array.isArray(reply) || (reply.messages != null && !Array.isArray(reply.messages))) {
+        throw new Error('invalid_typebot_response');
       }
-      operation = 'startChat';
-      replayed = history.map(turn => turn.correlation);
-      const recoveryContext = formatRecoveryContext(history);
-      if (history.length) log('typebot_history_recovered', { ...context, operation, turns: history.length });
-      if (supabaseEnabled) await relayState.fence();
-      if (blocked()) return finish(blocked());
-      reply = await typebot('typebots/' + encodeURIComponent(TYPEBOT_ID) + '/startChat', {
-        message: { type: 'text', text: allText },
-        prefilledVariables: {
-          relayRecoveryContext: recoveryContext,
-          name, phone: channel === 'whatsapp' ? to : '', channel, username,
-          contactId: to, professionalWhatsapp: 'https://wa.me/5521982995951',
-        },
-      }, context, operation);
-    }
-    if (!reply || typeof reply !== 'object' || Array.isArray(reply) || (reply.messages != null && !Array.isArray(reply.messages))) {
-      throw new Error('invalid_typebot_response');
-    }
-    const choices = reply.input?.type === 'choice input' && Array.isArray(reply.input.items)
-      ? reply.input.items.map(item => item?.content).filter(text => typeof text === 'string' && isPublicText(text))
-      : [];
-    const sessionId = reply.sessionId || previous?.id;
-    const bubbles = (reply.messages || []).filter(m => m?.type === 'text' && typeof m.content?.markdown === 'string')
-      .map(m => m.content.markdown);
-    log('typebot_processed', { ...context, operation, hasInput: !!reply.input,
-      sessionRef: typeof sessionId === 'string' && sessionId ? idempotencyKey(sessionId) : undefined,
-      textBlocks: bubbles.length, latencyMs: Date.now() - started });
-    if (supabaseEnabled && blocked()) return finish(blocked());
-    if (reply.input && typeof sessionId === 'string' && sessionId) {
-      const unrestricted = channel === 'instagram' ? IG_ALLOW_ALL : ALLOW_ALL;
-      await setSession(sessionKey, { id: sessionId, choices, name, username, until: unrestricted ? Date.now() + DAY : Infinity });
-    } else {
-      await setSession(sessionKey);
-      log('typebot_session_reset', { ...context, reason: reply.input ? 'missing_session_id' : 'flow_ended' });
+      choices = reply.input?.type === 'choice input' && Array.isArray(reply.input.items)
+        ? reply.input.items.map(item => item?.content).filter(text => typeof text === 'string' && isPublicText(text))
+        : [];
+      const sessionId = reply.sessionId || previous?.id;
+      bubbles = (reply.messages || []).filter(m => m?.type === 'text' && typeof m.content?.markdown === 'string')
+        .map(m => m.content.markdown);
+      log('typebot_processed', { ...context, operation, hasInput: !!reply.input,
+        sessionRef: typeof sessionId === 'string' && sessionId ? idempotencyKey(sessionId) : undefined,
+        textBlocks: bubbles.length, latencyMs: Date.now() - started });
+      if (supabaseEnabled && blocked()) return finish(blocked());
+      if (reply.input && typeof sessionId === 'string' && sessionId) {
+        const unrestricted = channel === 'instagram' ? IG_ALLOW_ALL : ALLOW_ALL;
+        await setSession(sessionKey, { id: sessionId, choices, name, username, until: unrestricted ? Date.now() + DAY : Infinity });
+      } else {
+        await setSession(sessionKey);
+        log('typebot_session_reset', { ...context, reason: reply.input ? 'missing_session_id' : 'flow_ended' });
+      }
     }
     try {
       await relayState.confirmModel(sessionKey, context.correlation, replayed);
@@ -723,7 +753,7 @@ async function processConversation(key, items, active) {
     }
 
     stage = 'control';
-    const required = channel === 'instagram' || env.TYPEBOT_REQUIRE_CONTROL === 'true';
+    const required = useGemini || channel === 'instagram' || env.TYPEBOT_REQUIRE_CONTROL === 'true';
     const parsed = typebotControls(bubbles, required);
     const { control } = parsed;
     const reason = parsed.reason || (control?.action === 'pause' ? 'typebot_pause_recovered' : undefined);
@@ -731,7 +761,8 @@ async function processConversation(key, items, active) {
     const generic = /^pode me explicar melhor o que voc[eê] precisa[?!.…]*$/iu;
     const clarified = messages.filter(text => !generic.test(withoutOpeningGreeting(text)));
     if (clarified.length < messages.length) {
-      log('typebot_generic_clarification', { ...context, onlyGeneric: !clarified.length });
+      log(useGemini ? 'gemini_generic_clarification' : 'typebot_generic_clarification',
+        { ...context, onlyGeneric: !clarified.length });
       if (clarified.length) messages = clarified;
     }
     if (control) log('typebot_decision', { ...context, classification: control.category, action: control.action });
@@ -786,7 +817,8 @@ async function processConversation(key, items, active) {
     return finish(failure || 'reply_sent', { detail: planReason, handoffResult, sent });
   } catch (error) {
     log('conversation_error', {
-      ...context, stage, operation, type: error?.name || 'Error', latencyMs: Date.now() - started,
+      ...context, stage, operation, type: error?.name || 'Error',
+      code: stage === 'gemini' ? error?.code || 'gemini_transport_error' : undefined, latencyMs: Date.now() - started,
     });
     if (stage === 'storage' && !blocked()) {
       const waiting = pending.get(key) || { items: [], timer: null, due: Date.now() };
@@ -796,14 +828,14 @@ async function processConversation(key, items, active) {
       active.requeued = true;
       return finish('storage_retry_pending');
     }
-    if (stage !== 'typebot' || blocked() || stale()) {
+    if (!['typebot', 'gemini'].includes(stage) || blocked() || stale()) {
       return finish(blocked() || (stale() && !sent ? 'superseded' : stage + '_failed'), { handoffResult, sent });
     }
     try {
-      const failure = await sendPublic([TURN_RETRY_TEXT]);
-      return finish(failure || 'reply_sent', { detail: 'typebot_failed', sent });
+      const failure = await sendPublic([AI_UNAVAILABLE_TEXT]);
+      return finish(failure || 'reply_sent', { detail: stage + '_failed', sent });
     } catch {
-      return finish('send_failed', { detail: 'typebot_failed', sent });
+      return finish('send_failed', { detail: stage + '_failed', sent });
     }
   }
 }
@@ -833,6 +865,9 @@ async function enqueueIncoming(event, restoredDue) {
   if (!pauseStorageHealthy) return skip('pause_storage_unavailable');
   if (isPaused(key)) return skip('paused');
   if (!normalizeText(data.text?.body) && !data.media?.length) return skip('empty_input');
+  const fixture = geminiFixture(event);
+  if (useGemini && !fixture) return skip('gemini_fixture_required');
+  if (!useGemini && fixture) return skip('gemini_provider_inactive');
   const due = restoredDue ?? Date.now() + DEBOUNCE_MS;
   const owner = relayState.owner;
   if (restoredDue === undefined && !await relayState.accept(eventId(event), event, due, key)) return skip('duplicate');
@@ -1480,7 +1515,9 @@ export const server = createServer(async (req, res) => {
           instagram: !!(IG_TOKEN && IG_ID && (env.INSTAGRAM_APP_SECRET || META_APP_SECRET) && (env.INSTAGRAM_VERIFY_TOKEN || META_VERIFY_TOKEN)),
           instagramTestOnly: !IG_ALLOW_ALL,
           typebot: !!(TYPEBOT_API && TYPEBOT_ID),
-          media: !!env.OPENAI_API_KEY,
+          aiProvider,
+          ...(useGemini ? { aiModel: GEMINI_MODEL } : {}),
+          media: !useGemini && !!env.OPENAI_API_KEY,
           ffmpeg: !!ffmpeg,
           pauseAdmin: !!env.CONVERSATION_ADMIN_TOKEN,
           pausePersistence: supabaseEnabled ? relayState.healthy : !!pauseFile && pauseStorageHealthy,

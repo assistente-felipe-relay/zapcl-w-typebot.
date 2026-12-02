@@ -374,3 +374,143 @@ test('saudação do dia civil em São Paulo usa os limites 06h, 12h e 18h', () =
   }
   assert.equal(withoutOpeningGreeting('Olá, **Boa tarde!** Como posso ajudar?'), 'Como posso ajudar?');
 });
+
+test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para OpenAI', async t => {
+  const { db, rpc } = await database(t);
+  const sender = '5521998000001';
+  const prompt = 'Prompt fictício copiado\nSem alterações.';
+  Object.assign(process.env, {
+    AI_PROVIDER: 'gemini', GEMINI_API_KEY: 'fake-gemini-key', GEMINI_SYSTEM_PROMPT: prompt,
+    PORT: '0', SUPABASE_RELAY_URL: url, SUPABASE_RELAY_SECRET_KEY: secretKey,
+    RELAY_STATE_ENCRYPTION_KEY: encryptionSecret, CONVERSATION_ADMIN_TOKEN: '',
+    RELAY_STATE_PATH: '', SESSION_STATE_PATH: '', PAUSE_STATE_PATH: '',
+    ALLOW_ALL_CONTACTS: 'false', INSTAGRAM_ALLOW_ALL_CONTACTS: 'false', HANDOFF_ENABLED: 'false',
+    NOTIFICATION_DRY_RUN: 'true', DEBOUNCE_MS: '', SEND_DELAY_MS: '0',
+    WHATSAPP_PROVIDER: 'meta', TEST_PHONE: sender, META_PHONE_NUMBER_ID: '99', META_ACCESS_TOKEN: 'fake-wa',
+    META_APP_SECRET: appSecret, INSTAGRAM_ACCOUNT_ID: '500', INSTAGRAM_ACCESS_TOKEN: 'fake-ig',
+    INSTAGRAM_TEST_USERS: sender, TYPEBOT_API: 'https://typebot.invalid/api', TYPEBOT_PUBLIC_ID: 'test-bot',
+    OPENAI_API_KEY: 'fake-openai-key',
+  });
+  const calls = [];
+  const sends = [];
+  const unexpected = [];
+  let status = 200;
+  let output = {decision: {category: 'support', action: 'reply'}, publicReply: 'Resposta do teste'};
+  const http = useFetch(t, async (target, options) => {
+    const address = new URL(target);
+    if (address.origin === url) return rpc(target, options);
+    if (address.hostname === 'generativelanguage.googleapis.com') {
+      assert.match(address.pathname, /gemini-3\.1-flash-lite:generateContent$/);
+      assert.equal(options.headers['x-goog-api-key'], 'fake-gemini-key');
+      assert.equal(address.search, '');
+      const body = JSON.parse(options.body);
+      assert.equal(body.systemInstruction.parts[0].text, prompt);
+      calls.push(JSON.parse(body.contents[0].parts[0].text));
+      return Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: JSON.stringify(output) }] } }] }, { status });
+    }
+    if (!['graph.facebook.com', 'graph.instagram.com'].includes(address.hostname)) {
+      unexpected.push(address.hostname);
+      throw new Error('serviço inesperado em modo Gemini');
+    }
+    assert.ok(address.pathname.endsWith('/messages'), 'sem consulta de mídia ou perfil');
+    const body = JSON.parse(options.body);
+    sends.push(body.text?.body || body.message?.text);
+    return Response.json(address.hostname === 'graph.instagram.com'
+      ? { message_id: 'ig-' + sends.length } : { messages: [{ id: 'wa-' + sends.length }] });
+  });
+
+  // Seed a prior, separate history under the same test contact.
+  const prior = state();
+  const priorKey = createHmac('sha256', encryptionSecret)
+    .update(JSON.stringify(['typebot', 'https://typebot.invalid/api', 'test-bot', 'whatsapp:99:552198000001'])).digest('hex');
+  await prior.maintain();
+  await prior.accept('old', {}, Date.now());
+  await prior.consume(['old'], priorKey, 'Histórico fixture exclusivo do Typebot', 'prior');
+  await prior.close();
+
+  let server;
+  let base;
+  async function boot() {
+    ({ server } = await import('../relay.mjs?gemini-test=' + (++instance)));
+    if (!server.listening) await once(server, 'listening');
+    base = 'http://127.0.0.1:' + server.address().port;
+  }
+  async function stop() {
+    if (!server) return;
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    server = undefined;
+    await eventually(async () => (await db.query('select owner from relay_private.writer')).rows[0].owner === null);
+  }
+  t.after(stop);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+
+  async function post(id, text, channel = 'whatsapp', type = 'text', from = sender) {
+    const wa = channel === 'whatsapp';
+    const body = JSON.stringify(wa ? {
+      object: 'whatsapp_business_account', entry: [{ changes: [{ field: 'messages', value: {
+        metadata: { phone_number_id: '99', display_phone_number: '5521998000000' },
+        messages: [{ id, from, type, timestamp: Math.floor(Date.now() / 1000),
+          ...(type === 'text' ? { text: { body: text } } : { audio: { id: 'fake-audio' } }) }],
+      } }] }],
+    } : {
+      object: 'instagram', entry: [{ id: '500', messaging: [{
+        sender: { id: from }, recipient: { id: '500' }, timestamp: Date.now(), message: { mid: id, text },
+      }] }],
+    });
+    const mac = createHmac('sha256', appSecret).update(body).digest('hex');
+    const response = await http(base + (wa ? '/webhook/meta' : '/webhook/instagram'), {
+      method: 'POST', body, headers: { 'x-hub-signature-256': 'sha256=' + mac },
+    });
+    assert.equal(response.status, 200);
+    await response.text();
+  }
+  await boot();
+  const health = await http(base + '/').then(response => response.json());
+  assert.equal(health.integrations.aiProvider, 'gemini');
+  assert.equal(health.integrations.media, false);
+  await post('ordinary', 'Mensagem sem marca');
+  await post('media', '', 'whatsapp', 'audio');
+  await post('not-allowed', '[TESTE GEMINI] Outra conta', 'whatsapp', 'text', '5521998000008');
+  t.mock.timers.tick(21000);
+  assert.equal(calls.length, 0);
+  assert.equal(sends.length, 0);
+
+  await post('first', '[TESTE GEMINI] Meu cenário fictício é receber orçamentos.');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === 1);
+  assert.deepEqual(calls[0], { canal: 'whatsapp', historico: [], mensagemAtual: 'Meu cenário fictício é receber orçamentos.' });
+  assert.match(sends[0], /Resposta do teste$/);
+  await eventually(async () => (await db.query("select count(*)::int as n from relay_private.records where kind = 'history'")).rows[0].n === 2);
+  await stop();
+  await boot();
+  await post('second', '[TESTE GEMINI] O que falei anteriormente?');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === 2);
+  assert.equal(calls[1].historico[0].cliente, 'Meu cenário fictício é receber orçamentos.');
+  assert.ok(calls[1].historico[0].assistente.includes('Resposta do teste'));
+  await post('ig', '[TESTE GEMINI] Cenário separado', 'instagram');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === 3);
+  assert.deepEqual(calls[2].historico, []);
+  assert.equal(calls[2].canal, 'instagram');
+
+  status = 429;
+  await post('quota', '[TESTE GEMINI] Simular limite');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === 4);
+  assert.match(sends[3], /serviço de IA está temporariamente indisponível/);
+  status = 200;
+  output = {decision: {category: 'finance', action: 'handoff'}, publicReply: 'Confirmação indevida'};
+  await post('invalid', '[TESTE GEMINI] Simular resposta inválida');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === 5);
+  assert.match(sends[4], /serviço de IA está temporariamente indisponível/);
+  assert.ok(!sends.some(text => /Confirmação indevida|Pode me explicar melhor/.test(text)));
+  assert.deepEqual(unexpected, []);
+  await stop();
+
+  process.env.ALLOW_ALL_CONTACTS = 'true';
+  await assert.rejects(import('../relay.mjs?gemini-unsafe=' + (++instance)), /gemini_requires_supabase_test_mode_prompt_and_key/);
+  process.env.ALLOW_ALL_CONTACTS = 'false';
+});
