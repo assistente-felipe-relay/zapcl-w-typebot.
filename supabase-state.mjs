@@ -235,6 +235,10 @@ export class SupabaseState {
     return createHmac('sha256', this.encryptionKey).update('contact:').update(conversation).digest('hex');
   }
 
+  hasGreeted(conversation) {
+    return !!this.state.contacts.get(this.contactRef(conversation))?.greetedOn;
+  }
+
   reserveGreeting(conversation, day) {
     return this.change(state => {
       const ref = this.contactRef(conversation);

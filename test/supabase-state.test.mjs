@@ -506,11 +506,12 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   t.after(stop);
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
 
-  async function post(id, text, channel = 'whatsapp', type = 'text', from = sender) {
+  async function post(id, text, channel = 'whatsapp', type = 'text', from = sender, profile) {
     const wa = channel === 'whatsapp';
     const body = JSON.stringify(wa ? {
       object: 'whatsapp_business_account', entry: [{ changes: [{ field: 'messages', value: {
         metadata: { phone_number_id: '99', display_phone_number: '5521998000000' },
+        ...(profile ? { contacts: [{ wa_id: from, profile: { name: profile } }] } : {}),
         messages: [{ id, from, type, timestamp: Math.floor(Date.now() / 1000),
           ...(type === 'text' ? { text: { body: text } } : { [type]: { id: 'fake-' + type } }) }],
       } }] }],
@@ -686,10 +687,89 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   assert.equal(recoveredItems.length, demand.items.length + 1);
   await repaired.close();
   delete process.env.GEMINI_STRUCTURED_DEMANDS;
+  await db.exec('delete from relay_private.records');
+  process.env.GEMINI_V31_OPENING = 'true';
+  await boot();
+  output = { decision: { category: 'personal', action: 'reply' }, publicReply: 'Oi! Tudo bem? Como posso te ajudar?' };
+  const countBeforeOpening = sends.length;
+  const callsBeforeOpening = calls.length;
+  await post('opening', '[TESTE GEMINI] Olá!', 'whatsapp', 'text', sender, 'Tamires Exemplo');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === countBeforeOpening + 1);
+  assert.match(sends.at(-1), /^(?:Bom dia|Boa tarde|Boa noite), Tamires!\n\nTudo bem\?/);
+  assert.equal(calls.length, callsBeforeOpening);
+  await stop();
+  await boot();
+  output = { decision: { category: 'lead', action: 'reply' }, publicReply: 'A consulta começa com uma conversa sobre seu objetivo.' };
+  await post('opening-followup', '[TESTE GEMINI] Como funciona a consulta?', 'whatsapp', 'text', sender, 'Tamires Exemplo');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === countBeforeOpening + 2);
+  assert.equal(calls.at(-1).abertura, undefined);
+  assert.doesNotMatch(JSON.stringify(calls.at(-1)), /Tamires/);
+  assert.doesNotMatch(sends.at(-1), /Tamires|Como posso te ajudar/);
+  await stop();
+  await db.exec('delete from relay_private.records');
+  await boot();
+  await post('opening-specific', '[TESTE GEMINI] Como funciona a consulta?', 'whatsapp', 'text', sender, 'Lina Exemplo');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === countBeforeOpening + 3);
+  assert.deepEqual(calls.at(-1).abertura, { nomeDisponivel: true, somenteCumprimento: false });
+  assert.doesNotMatch(JSON.stringify(calls.at(-1)), /Lina/);
+  assert.match(sends.at(-1), /Lina![\s\S]*consulta começa/);
+  await stop();
+  delete process.env.GEMINI_V31_OPENING;
+  await db.exec('delete from relay_private.records');
+  process.env.GEMINI_STRUCTURED_DEMANDS = 'true';
+  process.env.GEMINI_V32_ENABLED = 'true';
+  await boot();
+  const beforeV32 = sends.length;
+  output = { decision: { category: 'support', action: 'reply' }, publicReply: 'Boa!',
+    demandPlan: { askConfirmation: true, confirmed: false, changes: [
+      { id: 'NOVO', text: 'Revisar a quantidade do almoço', category: 'support', needsDetails: true },
+    ] } };
+  await post('v32-before-restart', '[TESTE GEMINI] Peça ao Felipe que revise a quantidade do almoço.');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === beforeV32 + 1);
+  assert.match(sends.at(-1), /Só pra confirmar os pedidos:/);
+  await stop();
+  await boot();
+  const beforeDeterministic = calls.length;
+  await post('v32-acknowledgment', '[TESTE GEMINI] kkkk');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === beforeV32 + 2);
+  assert.doesNotMatch(sends.at(-1), /Resumo para o Felipe|reenviar/iu);
+  await post('v32-deterministic', '[TESTE GEMINI] Sim, é isso.');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === beforeV32 + 3);
+  assert.match(sends.at(-1), /Resumo para o Felipe:[\s\S]*almoço/);
+  assert.equal(calls.length, beforeDeterministic);
+  await stop();
+  await boot();
+  output = { decision: { category: 'support', action: 'reply' }, publicReply: 'Certo.',
+    demandPlan: { askConfirmation: false, confirmed: false, changes: [
+      { id: 'NOVO', text: 'Revisar o lanche da tarde', category: 'support', needsDetails: false },
+    ] } };
+  await post('v32-append-after-restart', '[TESTE GEMINI] Também quero que reveja o lanche da tarde.');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === beforeV32 + 4);
+  assert.deepEqual(calls.at(-1).pendencias.map(item => item.id), ['P1']);
+  assert.match(sends.at(-1), /almoço[\s\S]*lanche/);
+  await stop();
+  const v32Read = state();
+  await v32Read.maintain();
+  const v32Items = v32Read.demands(conversation).items;
+  assert.deepEqual(v32Items.map(item => item.status), ['awaiting_details', 'awaiting_confirmation']);
+  assert.ok(v32Items[0].scopeConfirmedAt);
+  assert.notEqual(v32Items[0].id, v32Items[1].id);
+  await v32Read.close();
+  delete process.env.GEMINI_STRUCTURED_DEMANDS;
+  delete process.env.GEMINI_V32_ENABLED;
   if (liveKey && livePrompt) {
     liveCase = true;
     Object.assign(process.env, { GEMINI_SYSTEM_PROMPT: livePrompt, GEMINI_MODEL: 'gemini-3.5-flash-lite',
       GEMINI_API_KEY: liveKey, GEMINI_STRUCTURED_DEMANDS: 'true' });
+    if (process.env.FELIPE_LIVE_V31 === 'true') process.env.GEMINI_V31_OPENING = 'true';
+    if (process.env.FELIPE_LIVE_V32 === 'true') process.env.GEMINI_V32_ENABLED = 'true';
     const pause = ms => new Promise(resolve => {
       const timer = setInterval(() => { clearInterval(timer); resolve(); }, ms);
     });
@@ -715,17 +795,20 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
           const before = sends.length;
           await echo(id, '[TESTE GEMINI] ' + spec.human, spec.replyToLast ? 'wa-' + sends.length : undefined);
           evidence.turns.push({ human: spec.human, sends: sends.length - before });
+          if (process.env.FELIPE_LIVE_V31 === 'true') await stop();
           t.mock.timers.tick(180000);
+          if (process.env.FELIPE_LIVE_V31 === 'true') await boot();
           continue;
         }
         const input = typeof spec === 'string' ? spec : spec.media ? '' :
-          new RegExp(spec.if, 'iu').test(lastReply) ? spec.then : spec.else;
+          (spec.text ?? (new RegExp(spec.if, 'iu').test(lastReply) ? spec.then : spec.else));
+        assert.equal(typeof input, 'string', 'cada turno deve enviar o texto previsto no roteiro');
         if (lastRequest) await pause(Math.max(0, Number(process.env.FELIPE_LIVE_PACE || 17000) - (performance.now() - lastRequest)));
         const before = sends.length;
         const beforeCalls = calls.length;
         providerResult = undefined;
         lastRequest = performance.now();
-        await post(id, spec.media ? '' : '[TESTE GEMINI] ' + input, 'whatsapp', spec.media || 'text');
+        await post(id, spec.media ? '' : '[TESTE GEMINI] ' + input, 'whatsapp', spec.media || 'text', sender, spec.profile);
         t.mock.timers.tick(20001);
         const deadline = performance.now() + 40000;
         while (sends.length === before && performance.now() < deadline) await pause(50);
@@ -749,6 +832,8 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
     }
     liveCase = false;
     delete process.env.GEMINI_STRUCTURED_DEMANDS;
+    delete process.env.GEMINI_V31_OPENING;
+    delete process.env.GEMINI_V32_ENABLED;
   }
   delete process.env.GEMINI_V23_ENABLED;
 

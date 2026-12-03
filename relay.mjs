@@ -4,8 +4,9 @@
 
 import { greetingFor, withoutOpeningGreeting } from './daily-greeting.mjs';
 import { geminiAllowsNexusContact, geminiFixture, geminiMediaNote, geminiReply, geminiSocialSilence, loadGeminiPrompt,
-  applyDemandPlan, humanDemandProgress, pendingFromReply, selectGeminiModel, withoutGeminiIntroduction,
-  withoutGeminiOperationalClaims } from './gemini.mjs';
+  applyDemandPlan, confirmDeliveredDemandSummary, hasUnambiguousSummaryContext, humanDemandProgress, pendingFromReply, selectGeminiModel,
+  withVerifiedCommercialLocations, withoutEarlyCommercialOffer, withoutGeminiIntroduction,
+  withoutGeminiOperationalClaims, withoutGeminiSummaryQuestion } from './gemini.mjs';
 import { SupabaseState } from './supabase-state.mjs';
 import { RelayState, acquireWriter, atomicWrite } from './relay-state.mjs';
 import { interpretMedia } from './media.mjs';
@@ -111,6 +112,8 @@ const geminiModel = useGemini ? selectGeminiModel(env.GEMINI_MODEL || undefined)
 const geminiPromptInStorage = env.GEMINI_PROMPT_STORAGE === 'true';
 const geminiV23 = useGemini && env.GEMINI_V23_ENABLED === 'true';
 const structuredDemands = geminiV23 && env.GEMINI_STRUCTURED_DEMANDS === 'true';
+const geminiV31Opening = geminiV23 && env.GEMINI_V31_OPENING === 'true';
+const geminiV32 = structuredDemands && env.GEMINI_V32_ENABLED === 'true';
 const geminiV22 = useGemini && (geminiV23 || env.GEMINI_V22_ENABLED === 'true');
 if (useGemini && (!supabaseEnabled || !env.GEMINI_API_KEY?.trim() ||
     (!geminiPromptInStorage && !env.GEMINI_SYSTEM_PROMPT?.trim()) ||
@@ -592,6 +595,7 @@ async function processConversation(key, items, active) {
   let demandUpdate;
   let demandPlan;
   let socialTurn = false;
+  let firstOpening;
   const stale = () => !!pending.get(key)?.items.length;
   async function noteSuperseded() {
     try {
@@ -612,6 +616,7 @@ async function processConversation(key, items, active) {
     const formatted = [...new Set(parts.filter(Boolean))].join('\n\n');
     let publicText = formatted;
     let reservedDay;
+    let localGreeting;
     if (supabaseEnabled && formatted) {
       const { day, phrase } = greetingFor(Date.now());
       const reserved = await relayState.reserveGreeting(key, day);
@@ -621,8 +626,12 @@ async function processConversation(key, items, active) {
         if (!blocked()) await noteSuperseded();
         return blocked() || 'superseded';
       }
-      const body = [...new Set(parts.map(withoutOpeningGreeting).filter(Boolean))].join('\n\n');
-      publicText = reserved ? phrase + '!' + (body ? '\n\n' + body : '') :
+      const body = [...new Set(parts.map(withoutOpeningGreeting).map(part =>
+        firstOpening && reserved ? part.replace(/^(?:oi+|olá|opa)[!,.:]\s*/iu, '')
+          .replace(/^\p{L}/u, letter => letter.toUpperCase()) : part).filter(Boolean))].join('\n\n');
+      const greeting = firstOpening?.name ? phrase + ', ' + firstOpening.name : phrase;
+      if (reserved && firstOpening?.name) localGreeting = greeting;
+      publicText = reserved ? greeting + '!' + (body ? '\n\n' + body : '') :
         body || 'Como posso ajudar?';
     }
     const limit = channel === 'instagram' ? 1000 : 4096;
@@ -643,9 +652,11 @@ async function processConversation(key, items, active) {
     if (!result.ok) return 'send_failed';
     sent = 1;
     try {
-      if (!supabaseEnabled || active.owner === relayState.owner) await relayState.recordReply(sessionKey, context.correlation, text);
+      const historyReply = localGreeting ? text.slice(localGreeting.length + 1).trim() : text;
+      if (!supabaseEnabled || active.owner === relayState.owner) await relayState.recordReply(sessionKey, context.correlation, historyReply);
       if (geminiV22 && (demandUpdate || (demands?.awaiting && (!geminiV23 || !socialTurn)))) {
-        await relayState.markDemandDelivery(key, (demandUpdate || demands).version, !!demandUpdate?.awaiting, demandUpdate ? result.delivery : undefined);
+        await relayState.markDemandDelivery(key, (demandUpdate || demands).version,
+          !!demandUpdate?.awaiting && (!geminiV32 || publicText.length <= limit), demandUpdate ? result.delivery : undefined);
       }
     } catch {
       log('queue_storage_error', { ...context, operation: 'record_reply' });
@@ -666,6 +677,11 @@ async function processConversation(key, items, active) {
       return finish('merged_with_newer_batch');
     }
     const history = relayState.history(sessionKey);
+    if (geminiV31Opening && !relayState.hasGreeted(key) && !history.some(turn => turn.reply || turn.humanReply)) {
+      const profile = items.findLast(item => item.data.contact_name)?.data.contact_name || '';
+      const name = /^[\p{L}\p{M}][\p{L}\p{M}'’-]{0,39}(?=\s|$)/u.exec(profile.trim())?.[0];
+      firstOpening = { name, greetingOnly: /^(?:oi+|ol[aá]|opa|bom dia|boa tarde|boa noite)[!,.?\s]*$/iu.test(allText.trim()) };
+    }
     // Keep a bounded transcript of original text. Media descriptions and voice
     // transcripts are available to the live Typebot session only.
     const historyText = useGemini ? [allText, ...media].filter(Boolean).join('\n') :
@@ -677,12 +693,37 @@ async function processConversation(key, items, active) {
       /^(?:obrigad[oa]|valeu|oi|ol[aá]|bom dia|boa tarde|boa noite)[.!\s]*$/iu.test(allText.trim()));
     if (geminiV22 && !geminiV23 && !media.length && geminiSocialSilence(allText)) return finish('social_silence');
     if (geminiV23 && relayState.humanActive(key)) return finish('human_active');
+    if (firstOpening?.greetingOnly) {
+      stage = 'send';
+      const greeting = firstOpening.name ? 'Tudo bem? Como posso te ajudar?' :
+        'Tudo bem? Como posso te chamar? Me conta como posso te ajudar.';
+      const failure = await sendPublic([greeting]);
+      return finish(failure || 'reply_sent', { detail: 'first_contact_greeting', sent });
+    }
     if (geminiV23 && !allText && items.length === 1 && items[0].data.media?.[0]?.type === 'audio') {
       stage = 'send';
       const failure = await sendPublic(['Não consigo ouvir áudio agora. Consegue resumir por escrito, por favor?']);
       return finish(failure || 'reply_sent', { detail: 'audio_text_request', sent });
     }
     if (geminiV22) demands = relayState.demands(key);
+    if (geminiV32 && !media.length && demands?.awaiting && demands.delivered &&
+        /^(?:k{3,}|h[ae](?:h[ae])+|😂+|🤣+)[.!\s]*$/iu.test(allText.trim())) {
+      stage = 'send';
+      const failure = await sendPublic(['Tudo certo por aqui.']);
+      return finish(failure || 'reply_sent', { detail: 'summary_acknowledgment', sent });
+    }
+    if (geminiV32 && !media.length && hasUnambiguousSummaryContext(history)) {
+      demandUpdate = confirmDeliveredDemandSummary(demands, allText);
+      if (demandUpdate) {
+        stage = 'pending_summary';
+        await relayState.saveDemands(key, demandUpdate);
+        log('pending_summary_saved', { ...context, version: demandUpdate.version, items: demandUpdate.items.length,
+          confirmed: demandUpdate.items.filter(item => item.status === 'confirmed').length, method: 'explicit_confirmation' });
+        stage = 'send';
+        const failure = await sendPublic(['Resumo para o Felipe:\n' + demandUpdate.summary]);
+        return finish(failure || 'reply_sent', { detail: 'explicit_confirmation', sent });
+      }
+    }
     let bubbles;
     let choices = [];
     let name = '';
@@ -690,7 +731,7 @@ async function processConversation(key, items, active) {
     if (useGemini) {
       stage = 'gemini';
       const prompt = geminiPromptInStorage
-        ? await loadGeminiPrompt(env.SUPABASE_RELAY_URL, env.SUPABASE_RELAY_SECRET_KEY, geminiV23)
+        ? await loadGeminiPrompt(env.SUPABASE_RELAY_URL, env.SUPABASE_RELAY_SECRET_KEY, geminiV23, geminiV32)
         : env.GEMINI_SYSTEM_PROMPT;
       await relayState.fence();
       if (blocked() || stale()) return finish(blocked() || 'superseded');
@@ -698,6 +739,8 @@ async function processConversation(key, items, active) {
         apiKey: env.GEMINI_API_KEY, prompt, channel, history, text: allText,
         model: geminiModel,
         demands, media,
+        useDemandAliases: geminiV32,
+        ...(firstOpening ? { opening: { nameAvailable: !!firstOpening.name } } : {}),
         ...(structuredDemands ? {
           onDemandPlan: plan => { demandPlan = plan; },
           onDemandValidation: fields => log('gemini_demand_validation', { ...context, ...fields }),
@@ -803,8 +846,11 @@ async function processConversation(key, items, active) {
     const required = useGemini || channel === 'instagram' || env.TYPEBOT_REQUIRE_CONTROL === 'true';
     const parsed = typebotControls(bubbles, required);
     const { control } = parsed;
-    const reason = parsed.reason || (control?.action === 'pause' ? 'typebot_pause_recovered' : undefined);
+    const reason = (geminiV32 && control?.action === 'reply' && parsed.reason === 'typebot_silence_recovered'
+      ? undefined : parsed.reason) || (control?.action === 'pause' ? 'typebot_pause_recovered' : undefined);
     let messages = parsed.messages;
+    if (geminiV32) messages = messages.map(reply =>
+      withoutEarlyCommercialOffer(withVerifiedCommercialLocations(reply), allText, history)).filter(Boolean);
     if (geminiV22) messages = messages.map(text => withoutGeminiIntroduction(text, allText, geminiV23)).filter(Boolean);
     if (structuredDemands) messages = messages.map(withoutGeminiOperationalClaims).filter(Boolean);
     if (geminiV22 && !geminiAllowsNexusContact(allText, history.findLast(turn => turn.reply)?.reply)) {
@@ -871,7 +917,8 @@ async function processConversation(key, items, active) {
     if (addAudioHint) messages.push('Se puder, envie as próximas dúvidas por escrito.');
     if (geminiV22 && control && (!geminiV23 || !socialTurn)) {
       demandUpdate = structuredDemands
-        ? applyDemandPlan(demands, demandPlan, allText, items.map(eventId))
+        ? applyDemandPlan(demands, geminiV32 && !hasUnambiguousSummaryContext(history)
+          ? { ...demandPlan, confirmed: false } : demandPlan, allText, items.map(eventId), Date.now(), geminiV32)
         : pendingFromReply(demands, allText, messages.join('\n'), items.map(eventId), control.category, Date.now(), geminiV23);
       const imageEvents = items.filter(item => item.data.media?.some(value => value.type === 'image'));
       if (imageEvents.length && demands?.items.length === 1 &&
@@ -889,8 +936,8 @@ async function processConversation(key, items, active) {
         if (demandUpdate.confirmedAt && !demandUpdate.awaiting) {
           messages = ['Resumo para o Felipe:\n' + demandUpdate.summary];
         } else if (demandUpdate.awaiting && (demandUpdate.inferred || geminiV23)) {
-          const reply = messages.join('\n');
-          const contextText = structuredDemands ? reply : geminiV23 && !demandUpdate.inferred
+          const reply = (geminiV32 ? messages.filter(message => message !== TURN_RETRY_TEXT) : messages).join('\n');
+          const contextText = structuredDemands ? withoutGeminiSummaryQuestion(reply) : geminiV23 && !demandUpdate.inferred
             ? reply.split(/\r?\n(?=\s*1[.)]\s)/u)[0]
             : reply.split(/(?<=[.!?])\s+/u).filter(part => !part.endsWith('?')).join(' ');
           messages = [[contextText, 'Só pra confirmar os pedidos:', demandUpdate.summary,
@@ -1651,7 +1698,7 @@ export const server = createServer(async (req, res) => {
           aiProvider,
           ...(useGemini ? { aiModel: geminiModel } : {}),
           ...(useGemini ? { geminiPromptSource: geminiPromptInStorage ? 'supabase' : 'environment' } : {}),
-          ...(useGemini ? { geminiV22, geminiV23, structuredDemands } : {}),
+          ...(useGemini ? { geminiV22, geminiV23, geminiV32, structuredDemands } : {}),
           media: !useGemini && !!env.OPENAI_API_KEY,
           ffmpeg: !!ffmpeg,
           pauseAdmin: !!env.CONVERSATION_ADMIN_TOKEN,

@@ -103,7 +103,7 @@ async function repairDemands({ model, apiKey, demands, text, checked, deadline }
   return checkDemandPlan(JSON.parse(candidate.content.parts.filter(part => !part.thought).map(part => part.text || '').join('')), demands);
 }
 
-export function applyDemandPlan(previous, plan, text, sourceIds, now = Date.now()) {
+export function applyDemandPlan(previous, plan, text, sourceIds, now = Date.now(), confirmScope = false) {
   const items = [...(previous?.items || [])];
   const affirmative = /^(?:sim|isso(?: mesmo)?|est[aá] certo|correto|confirmo|pode (?:registrar|anotar)|sim[, ]+é isso)(?:[.!\s]*$|[, ]+e também\b)/iu.test(text.trim());
   const approved = plan.confirmed && affirmative && previous?.awaiting && previous.delivered;
@@ -111,12 +111,19 @@ export function applyDemandPlan(previous, plan, text, sourceIds, now = Date.now(
   if (approved) {
     for (const [index, item] of items.entries()) {
       if (item.status === 'awaiting_confirmation') items[index] = { ...item, status: 'confirmed', updatedAt: now };
+      if (confirmScope && item.status === 'awaiting_details') items[index] = { ...item, scopeConfirmedAt: now };
     }
   }
   const normalized = value => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const onlyStatus = confirmScope && /\b(?:ainda est[aá] pendente|continua pendente|j[aá] foi (?:resolvido|conclu[ií]do)|o que (?:ainda falta|continua pendente))\b/iu.test(text) &&
+    !/\b(?:tamb[eé]m|al[eé]m disso|acrescente|refa[çc]a|reabra|quero que|pe[çc]a)\b/iu.test(text);
+  const humanRequest = /\b(?:contraproposta|recado|pe[çc]a ao felipe|para (?:o )?felipe (?:verificar|avaliar|conferir))\b/iu.test(text);
   let changed = false;
   for (const [position, change] of plan.changes.entries()) {
+    if (onlyStatus) continue;
     const value = change.text.trim();
+    if (confirmScope && !change.id && !humanRequest && ['lead', 'scheduling'].includes(change.category) &&
+        /\b(?:objetivo|interesse|prefer[eê]ncia|modalidade|disponibilidade|agendamento|hor[áa]rio|valor(?:es)?|atendimento online)\b/iu.test(value)) continue;
     const found = items.findIndex(item => open(item) && (change.id ? item.id === change.id : normalized(item.text) === normalized(value)));
     const current = items[found];
     const status = change.needsDetails ? 'awaiting_details' : 'awaiting_confirmation';
@@ -126,18 +133,66 @@ export function applyDemandPlan(previous, plan, text, sourceIds, now = Date.now(
     items[found < 0 ? items.length : found] = {
       ...current, id: current?.id || sourceIds[0] + ':' + position,
       text: value, category: change.category, status,
+      ...(confirmScope ? { scopeConfirmedAt: undefined } : {}),
       sources: [...new Set([...(current?.sources || []), ...sourceIds])].slice(-12),
       firstSeenAt: current?.firstSeenAt || now, updatedAt: now,
     };
     changed = true;
   }
   const active = items.filter(open);
-  const awaiting = !!active.length && plan.askConfirmation && active.some(item => item.status === 'awaiting_confirmation') &&
-    active.every(item => item.status !== 'awaiting_details');
+  const readySummary = confirmScope && changed && !plan.incomplete &&
+    (previous?.confirmedAt || active.every(item => item.status !== 'awaiting_details'));
+  const awaiting = !!active.length && (plan.askConfirmation || readySummary) &&
+    active.some(item => item.status === 'awaiting_confirmation' || (confirmScope && item.status === 'awaiting_details' && !item.scopeConfirmedAt)) &&
+    (confirmScope || active.every(item => item.status !== 'awaiting_details'));
   if (!changed && !approved && !awaiting) return undefined;
   return { items, summary: active.map((item, i) => (i + 1) + '. ' + item.text).join('\n'),
     version: (previous?.version || 0) + 1, retainOpen: true, awaiting, delivered: false, updatedAt: now,
     ...(approved && !changed ? { confirmedAt: now } : {}) };
+}
+
+export function confirmDeliveredDemandSummary(previous, text, now = Date.now()) {
+  if (!previous?.awaiting || !previous.delivered || !previous.deliveredRef ||
+      !/^(?:(?:sim[, ]+)?(?:e|é) isso(?: mesmo)?|sim|isso(?: mesmo)?|est[aá] certo|correto|confirmo|pode (?:anotar|registrar))[.!\s]*$/iu.test(text.trim())) return;
+  return applyDemandPlan(previous, { confirmed: true, askConfirmation: false, changes: [] }, text, [], now, true);
+}
+
+export function hasUnambiguousSummaryContext(history) {
+  const summary = history.findLastIndex(turn => /só pra confirmar os pedidos:/iu.test(turn.reply || ''));
+  return summary >= 0 && history.slice(summary + 1).every(turn =>
+    !turn.humanReply && !/\?/u.test(turn.reply || ''));
+}
+
+export function withoutEarlyCommercialOffer(reply, text, history) {
+  const incoming = [...history.map(turn => turn.text), text].join('\n');
+  const price = /\b(?:pre[çc]o|valor(?:es)?|quanto custa)\b/iu;
+  const offer = /\b(?:(?:se (?:quiser|preferir),?\s*)?(?:quer(?:ia)?(?: que eu)?|(?:já )?posso|(?:já )?te (?:passo|mando|envio)))\b[^?!.\n]{0,70}\b(?:contato|whatsapp|telefone|link|recep[çc][ãa]o|equipe da nexus)\b[^?!.\n]*(?:[?!.]|$)/giu;
+  const scheduling = /\b(?:quero|gostaria de|vamos|preciso)\s+(?:marcar|agendar|remarcar|contratar)\b/iu;
+  const insistent = /\b(?:s[oó]|apenas|somente|insisto)\b.{0,35}\b(?:valor|pre[çc]o|quanto custa)\b/iu.test(text) ||
+    (price.test(text) && history.some(turn => price.test(turn.text || '')));
+  const choice = incoming.split('\n').findLast(line =>
+    /^(?:presencial|online)[.!\s]*$/iu.test(line.trim()) ||
+    /\b(?:prefiro|quero|escolho|pode ser|vou fazer)\b[^?!\n]{0,30}\b(?:presencial|online)\b/iu.test(line));
+  const unit = /\b(?:estrada da g[áa]vea|freguesia)\b/iu.test(incoming);
+  const interest = history.some((turn, i) => /faz sentido|te ajudaria|funciona (?:pra|para) voc[eê]/iu.test(turn.reply || '') &&
+    /^(?:sim(?:,?\s+faz sentido)?|com certeza|faz sentido|gostei|boa ideia)[!, .]*$/iu.test((history[i + 1]?.text || text).trim()));
+  if (price.test(incoming) && !interest && !choice && !scheduling.test(text) &&
+      /faz sentido|te ajudaria|funciona (?:pra|para) voc[eê]/iu.test(reply)) {
+    reply = reply.replace(/\b(?:voc[eê]\s+)?prefere\b[^?!\n]{0,75}\b(?:presencial|online)\b[^?!\n]*\?/giu, '').trim();
+  }
+  if (geminiAllowsNexusContact(text, history.findLast(turn => turn.reply)?.reply) || insistent ||
+      scheduling.test(text) || (choice && interest && (/\bonline\b/iu.test(choice) || unit)) || !price.test(incoming)) return reply;
+  return reply.replace(offer, '').replace(/\s+([,.:])/gu, '$1').replace(/[,;:]\s*$/u, '').trim();
+}
+
+export function withVerifiedCommercialLocations(reply) {
+  return reply
+    .replace(/\b(?:De segunda a sexta|Nos dias [úu]teis)\b[^.!?\n]{0,60}\bcostuma(?:m|mos)?\b[^.!?\n]*?(?:,\s*mas\s+|[.!]\s*)/giu, '')
+    .replace(/\b(?:os\s+)?atendimentos?\b[^.!?\n]{0,80}\b(?:acontece(?:m)?|ocorre(?:m)?|funciona(?:m)?)\b[^.!?\n]{0,40}\bde segunda a sexta(?:-feira)?\b[^.!?\n]*[.!]?/giu,
+      'Felipe não atende aos sábados, domingos ou feriados. Os demais horários precisam ser conferidos com a clínica.')
+    .replace(/\bna G[áa]vea\b/giu, 'na Estrada da Gávea')
+    .replace(/(?<=[.!?]\s)os hor[áa]rios/gu, 'Os horários')
+    .trim();
 }
 export const geminiPromptObject = 'felipe-gemini/prompt.md';
 
@@ -231,9 +286,13 @@ export function withoutGeminiIntroduction(reply, input, allowAssistant = false) 
 
 export function withoutGeminiOperationalClaims(reply) {
   return reply.split(/(?<=[.!?])\s+|\n+/u).filter(part =>
-    !/\b(?:anotei|salvei|registrei|ficou (?:anotad[oa]|registrad[oa]|salv[oa]|guardad[oa])|deixei (?:tudo |isso )?anotad[oa])\b/iu.test(part) &&
+    !/\b(?:anotei|salvei|registrei|(?:ficou|ficaram|deixei)\s+[^.!?\n]{0,65}\b(?:anotad[oa]s?|registrad[oa]s?|salv[oa]s?|guardad[oa]s?)|deixei\s+(?:o\s+)?resumo\s+organizad[oa])\b/iu.test(part) &&
     !/\b(?:vou|irei|vamos)\s+(?:perguntar|confirmar|verificar|falar|checar|conferir|combinar|mandar|enviar|avisar|acionar)\b[^.!?\n]{0,75}\b(?:felipe|cl[ií]nica|equipe|recep[çc][ãa]o)\b/iu.test(part)
   ).join(' ').trim();
+}
+
+export function withoutGeminiSummaryQuestion(reply) {
+  return reply.replace(/(?:^|\s)(?:é isso|está certo)\?\s*(?:tem mais alguma solicita[çc][ãa]o\?)?\s*$/iu, '').trim();
 }
 
 export function humanDemandProgress(previous, text, reference, now = Date.now()) {
@@ -268,11 +327,12 @@ export function humanDemandProgress(previous, text, reference, now = Date.now())
     updatedAt: now, retainOpen: true };
 }
 
-export async function loadGeminiPrompt(url, secretKey, v23 = false) {
+export async function loadGeminiPrompt(url, secretKey, v23 = false, v32 = false) {
   try {
     const base = new URL(url);
     if (base.protocol !== 'https:') throw new Error();
-    const path = '/storage/v1/object/authenticated/' + (v23 ? 'felipe-gemini/prompt-v23.md' : geminiPromptObject);
+    const object = v32 ? 'felipe-gemini/prompt-v32.md' : v23 ? 'felipe-gemini/prompt-v23.md' : geminiPromptObject;
+    const path = '/storage/v1/object/authenticated/' + object;
     const headers = { apikey: secretKey };
     if (secretKey.startsWith('eyJ')) headers.Authorization = 'Bearer ' + secretKey;
     const response = await fetch(new URL(path, base), {
@@ -338,7 +398,14 @@ async function generate(model, apiKey, body, onRetry, canRetry) {
 }
 
 export async function geminiReply({ apiKey, prompt, channel, history, text, model, onRetry, canRetry, demands, media,
-  onDemandPlan, onDemandValidation, onUsage }) {
+  onDemandPlan, onDemandValidation, onUsage, opening, useDemandAliases }) {
+  const references = useDemandAliases ? (demands?.items || []).filter(openDemand)
+    .map((item, index) => ({ ...item, id: 'P' + (index + 1), storageId: item.id })) : undefined;
+  const modelDemands = references ? { ...demands, items: references } : demands;
+  const modelSchema = references ? { ...demandSchema, properties: { ...demandSchema.properties,
+    changes: { ...demandSchema.properties.changes, items: { ...demandSchema.properties.changes.items,
+      properties: { ...demandSchema.properties.changes.items.properties,
+        id: { type: 'STRING', enum: ['NOVO', ...references.map(item => item.id)] } } } } } } : demandSchema;
   const body = JSON.stringify({
     systemInstruction: { parts: [
       { text: prompt },
@@ -353,14 +420,24 @@ export async function geminiReply({ apiKey, prompt, channel, history, text, mode
         'needsDetails indica informação faltante. askConfirmation solicita exibição do resumo por este backend quando todos os itens têm detalhes suficientes. ' +
         'confirmed só vale se a mensagem atual for aceite explícito de uma pergunta-resumo já entregue. Apenas Felipe pode resolver pendências. ' +
         'Não diga no publicReply que salvou ou notificou. Não inclua listas de resumo no publicReply: o backend monta a lista após confirmar a escrita.' }] : []),
+      ...(opening ? [{ text: 'O relay já cuida da abertura. A mensagem atual não é um cumprimento isolado. ' +
+        'Responda agora o pedido concreto. Não devolva uma abertura genérica nem pergunte como pode ajudar.' }] : []),
+      ...(references ? [{ text: 'Regra técnica de referência: use NOVO para criar nova pendência, mesmo se já houver outras abertas. ' +
+        'Use P1, P2 etc. apenas se uma pendência presente está sendo corrigida. Não reapresente itens anteriores sem mudança. ' +
+        'Uma solicitação adicional não substitui o pedido anterior. Para verificar a lista, basta ter pedidos identificáveis; detalhes que Felipe decidir podem ficar em aberto. ' +
+        'Use pendenciasConcluidas para responder consultas de status; perguntar se algo ainda está pendente não é pedir que seja reaberto.' }] : []),
     ] },
     contents: [{ role: 'user', parts: [{ text: JSON.stringify({
       canal: channel,
       historico: history.map(turn => (turn.humanReply ? { felipe: turn.humanReply } : { cliente: turn.text, ...(turn.reply ? { assistente: turn.reply } : {}) })),
       mensagemAtual: text,
-      ...(demands?.items.length ? { pendencias: demands.items.filter(item => !['resolved', 'cancelled'].includes(item.status)).map(({ id, text, status, imageReviewNeeded }) => ({
+      ...(opening ? { abertura: { nomeDisponivel: opening.nameAvailable, somenteCumprimento: false } } : {}),
+      ...(modelDemands?.items.length ? { pendencias: modelDemands.items.filter(openDemand).map(({ id, text, status, imageReviewNeeded }) => ({
         ...(onDemandPlan ? { id } : {}), texto: text, status, ...(imageReviewNeeded ? { imagemPendenteDeRevisao: true } : {}),
       })) } : {}),
+      ...(references && demands?.items.some(item => item.status === 'resolved') ? {
+        pendenciasConcluidas: demands.items.filter(item => item.status === 'resolved').slice(-6).map(item => item.text),
+      } : {}),
       ...(onDemandPlan && demands?.awaiting && demands.delivered ? { resumoAguardandoConfirmacao: true } : {}),
       ...(media?.length ? { avisosDeMidiaDoCanal: media } : {}),
     }) }] }],
@@ -380,7 +457,7 @@ export async function geminiReply({ apiKey, prompt, channel, history, text, mode
             },
           },
           publicReply: { type: 'STRING' },
-          ...(onDemandPlan ? { demandPlan: demandSchema } : {}),
+          ...(onDemandPlan ? { demandPlan: modelSchema } : {}),
         },
       },
     },
@@ -405,14 +482,18 @@ export async function geminiReply({ apiKey, prompt, channel, history, text, mode
   const bubbles = ['[[RELAY_V1]]' + JSON.stringify(output.decision), output.publicReply.trim()];
   if (!typebotControls(bubbles, true).control) throw failure('gemini_invalid_output');
   if (onDemandPlan) {
-    const checked = checkDemandPlan(output.demandPlan, demands);
+    const plan = output.demandPlan;
+    if (references && Array.isArray(plan?.changes)) {
+      plan.changes = plan.changes.map(item => item?.id === 'NOVO' ? { ...item, id: '' } : item);
+    }
+    const checked = checkDemandPlan(plan, modelDemands);
     const defect = checked.rejected.length;
     let recovered = 0;
     let attempted = false;
     if (defect && text.trim() && canRetry?.() !== false && deadline - performance.now() >= 1000) {
       attempted = true;
       try {
-        const repaired = await repairDemands({ model: selected, apiKey, demands, text, checked, deadline });
+        const repaired = await repairDemands({ model: selected, apiKey, demands: modelDemands, text, checked, deadline });
         const known = new Set(checked.changes.map(item => demandKey(item.text)));
         for (const item of repaired?.changes || []) {
           const key = demandKey(item.text);
@@ -431,7 +512,8 @@ export async function geminiReply({ apiKey, prompt, channel, history, text, mode
       issues: checked.issues, accepted: checked.changes.length, recovered, unresolved: defect - recovered, attempted,
     });
     onDemandPlan({
-      changes: checked.changes,
+      changes: references ? checked.changes.map(item => ({ ...item,
+        id: references.find(reference => reference.id === item.id)?.storageId || '' })) : checked.changes,
       askConfirmation: checked.askConfirmation && !incomplete,
       confirmed: checked.confirmed && !defect,
       ...(incomplete ? { incomplete: true } : {}),
