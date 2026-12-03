@@ -428,7 +428,23 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   let output = {decision: {category: 'support', action: 'reply'}, publicReply: 'Resposta do teste'};
   const http = useFetch(t, async (target, options) => {
     const address = new URL(target);
+    if (address.origin === url && address.pathname.endsWith('/prompt-v32-final.md')) return new Response(prompt);
     if (address.origin === url) return rpc(target, options);
+    if (address.origin === 'https://api.openai.com') {
+      const request = JSON.parse(options.body);
+      assert.equal(address.pathname, '/v1/responses');
+      assert.equal(options.headers.Authorization, 'Bearer fake-openai-relay-key');
+      assert.equal(request.model, 'gpt-5.4-mini-2026-03-17');
+      assert.equal(request.store, false);
+      assert.equal(request.text.format.strict, true);
+      assert.equal(request.text.format.schema.properties.demandPlan.additionalProperties, false);
+      assert.ok(request.instructions.startsWith(prompt));
+      assert.match(request.instructions, /exigem avaliação e revisão de Felipe/);
+      assert.doesNotMatch(options.body, /5521998000001|fake-wa|fake-ig/);
+      calls.push(JSON.parse(request.input));
+      return Response.json({ status: 'completed', output: [{ type: 'message', role: 'assistant',
+        content: [{ type: 'output_text', text: JSON.stringify(output) }] }] });
+    }
     if (address.hostname === 'generativelanguage.googleapis.com') {
       if (liveCase) {
         assert.ok(liveKey && livePrompt);
@@ -795,6 +811,31 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   assert.ok(v32Items[0].scopeConfirmedAt);
   assert.notEqual(v32Items[0].id, v32Items[1].id);
   await v32Read.close();
+  Object.assign(process.env, { AI_PROVIDER: 'openai-direct', OPENAI_RELAY_API_KEY: 'fake-openai-relay-key',
+    OPENAI_RELAY_BILLING_AUTHORIZED: 'true' });
+  await boot();
+  const beforeOpenAI = sends.length;
+  output = { decision: { category: 'support', action: 'reply' }, publicReply: 'Esse ajuste precisa da revisão do Felipe.',
+    demandPlan: { confirmed: false, askConfirmation: false, changes: [] } };
+  await post('openai-after-switch', '[TESTE IA] Como está o pedido de almoço?');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === beforeOpenAI + 1);
+  assert.match(sends.at(-1), /Sou o assistente de IA do Felipe/);
+  assert.equal(calls.at(-1).pendencias.length, 2);
+  assert.ok(calls.at(-1).historico.some(turn => turn.cliente?.includes('lanche')));
+  await post('openai-instagram', '[TESTE IA] Como está o pedido de almoço?', 'instagram');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === beforeOpenAI + 2);
+  assert.equal(calls.at(-1).canal, 'instagram');
+  assert.equal(calls.at(-1).pendencias, undefined);
+  await post('openai-next', '[TESTE IA] Entendi. E amanhã?');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === beforeOpenAI + 3);
+  assert.doesNotMatch(sends.at(-1), /Sou o assistente de IA do Felipe/);
+  await stop();
+  process.env.AI_PROVIDER = 'gemini';
+  delete process.env.OPENAI_RELAY_API_KEY;
+  delete process.env.OPENAI_RELAY_BILLING_AUTHORIZED;
   delete process.env.GEMINI_STRUCTURED_DEMANDS;
   delete process.env.GEMINI_V32_ENABLED;
   if (liveKey && livePrompt) {

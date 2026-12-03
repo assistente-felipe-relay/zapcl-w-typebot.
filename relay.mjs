@@ -3,7 +3,7 @@
 // Relay V3 | Node.js 20+
 
 import { greetingFor, withoutOpeningGreeting } from './daily-greeting.mjs';
-import { geminiAllowsNexusContact, geminiFixture, geminiMediaNote, geminiReply, geminiSocialSilence, loadGeminiPrompt,
+import { aiDisclosure, openAIModel, geminiAllowsNexusContact, geminiFixture, geminiMediaNote, geminiReply, geminiSocialSilence, loadGeminiPrompt,
   applyDemandPlan, confirmDeliveredDemandSummary, hasUnambiguousSummaryContext, humanDemandProgress, pendingFromReply, selectGeminiModel,
   withVerifiedCommercialLocations, withoutEarlyCommercialOffer, withoutGeminiIntroduction,
   humanizedOpening, nexusNumber, withoutInitialPriceDeflection,
@@ -107,20 +107,26 @@ const HANDOFF_TEST_TO = digits(env.HANDOFF_TEST_TO);
 const NOTIFICATION_DRY_RUN = env.NOTIFICATION_DRY_RUN !== 'false';
 
 const aiProvider = env.AI_PROVIDER || 'openai';
-if (!['openai', 'gemini'].includes(aiProvider)) throw new Error('invalid_ai_provider');
+if (!['openai', 'gemini', 'openai-direct'].includes(aiProvider)) throw new Error('invalid_ai_provider');
 const useGemini = aiProvider === 'gemini';
-const geminiModel = useGemini ? selectGeminiModel(env.GEMINI_MODEL || undefined) : undefined;
-const geminiPromptInStorage = env.GEMINI_PROMPT_STORAGE === 'true';
-const geminiV23 = useGemini && env.GEMINI_V23_ENABLED === 'true';
-const structuredDemands = geminiV23 && env.GEMINI_STRUCTURED_DEMANDS === 'true';
-const geminiV31Opening = geminiV23 && env.GEMINI_V31_OPENING === 'true';
-const geminiV32 = structuredDemands && env.GEMINI_V32_ENABLED === 'true';
-const geminiV22 = useGemini && (geminiV23 || env.GEMINI_V22_ENABLED === 'true');
+const useOpenAIDirect = aiProvider === 'openai-direct';
+const useDirectAI = useGemini || useOpenAIDirect;
+const directProvider = useOpenAIDirect ? 'openai' : 'gemini';
+const directModel = useOpenAIDirect ? openAIModel : useGemini ? selectGeminiModel(env.GEMINI_MODEL || undefined) : undefined;
+const geminiPromptInStorage = useOpenAIDirect || env.GEMINI_PROMPT_STORAGE === 'true';
+const geminiV23 = useOpenAIDirect || (useGemini && env.GEMINI_V23_ENABLED === 'true');
+const structuredDemands = geminiV23 && (useOpenAIDirect || env.GEMINI_STRUCTURED_DEMANDS === 'true');
+const geminiV31Opening = geminiV23 && (useOpenAIDirect || env.GEMINI_V31_OPENING === 'true');
+const geminiV32 = structuredDemands && (useOpenAIDirect || env.GEMINI_V32_ENABLED === 'true');
+const geminiV22 = useDirectAI && (geminiV23 || env.GEMINI_V22_ENABLED === 'true');
 if (useGemini && (!supabaseEnabled || !env.GEMINI_API_KEY?.trim() ||
     (!geminiPromptInStorage && !env.GEMINI_SYSTEM_PROMPT?.trim()) ||
     ALLOW_ALL || IG_ALLOW_ALL || HANDOFF_ENABLED || !NOTIFICATION_DRY_RUN)) {
   throw new Error('gemini_requires_supabase_test_mode_prompt_and_key');
 }
+if (useOpenAIDirect && (!supabaseEnabled || !env.OPENAI_RELAY_API_KEY?.trim() ||
+    env.OPENAI_RELAY_BILLING_AUTHORIZED !== 'true' || !TEST_PHONE || ALLOW_ALL || IG_ALLOW_ALL ||
+    HANDOFF_ENABLED || !NOTIFICATION_DRY_RUN)) throw new Error('openai_direct_requires_authorized_billing_and_test_mode');
 
 const destinations = {
   commercial: digits(env.COMMERCIAL_HANDOFF_PHONE) || CLINIC_PHONE,
@@ -566,7 +572,7 @@ async function processConversation(key, items, active) {
     conversation: idempotencyKey(key),
   };
   // The free provider only receives the history collected in its own fixture mode.
-  const sessionKey = pauseKey(JSON.stringify(useGemini
+  const sessionKey = pauseKey(JSON.stringify(useDirectAI
     ? ['gemini-fixtures', key] : ['typebot', TYPEBOT_API, TYPEBOT_ID, key]));
   const started = Date.now();
   const finish = (reason, fields = {}) => log('conversation_outcome', {
@@ -597,6 +603,7 @@ async function processConversation(key, items, active) {
   let demandPlan;
   let socialTurn = false;
   let firstOpening;
+  let showAIDisclosure = false;
   const stale = () => !!pending.get(key)?.items.length;
   async function noteSuperseded() {
     try {
@@ -637,7 +644,10 @@ async function processConversation(key, items, active) {
         body || 'Como posso ajudar?';
     }
     const limit = channel === 'instagram' ? 1000 : 4096;
-    const text = publicText.length <= limit ? publicText : publicText.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/u, '') + '…';
+    const disclosure = showAIDisclosure && !publicText.includes(aiDisclosure) ? '\n\n' + aiDisclosure : '';
+    const maxBody = limit - disclosure.length;
+    const text = (publicText.length <= maxBody ? publicText :
+      publicText.slice(0, maxBody - 1).replace(/[\uD800-\uDBFF]$/u, '') + '…') + disclosure;
     if (!text) return 'empty_public_reply';
     if (geminiV23 && relayState.humanActive(key)) {
       if (reservedDay) await relayState.cancelGreeting(key, reservedDay);
@@ -666,7 +676,7 @@ async function processConversation(key, items, active) {
   }
 
   try {
-    const { blocks, failedMedia, hasAudio } = useGemini
+    const { blocks, failedMedia, hasAudio } = useDirectAI
       ? { blocks: items.map(geminiFixture).filter(Boolean), failedMedia: false, hasAudio: false }
       : await collectBatch(items, context, () => !blocked());
     const media = geminiV22 ? items.map(geminiMediaNote).filter(Boolean) : [];
@@ -679,6 +689,7 @@ async function processConversation(key, items, active) {
       return finish('merged_with_newer_batch');
     }
     const history = relayState.history(sessionKey);
+    showAIDisclosure = useOpenAIDirect && !history.some(turn => turn.reply?.includes(aiDisclosure));
     if (geminiV31Opening && !relayState.hasGreeted(key) && !history.some(turn => turn.reply || turn.humanReply)) {
       const profile = items.findLast(item => item.data.contact_name)?.data.contact_name || '';
       const name = /^[\p{L}\p{M}][\p{L}\p{M}'’-]{0,39}(?=\s|$)/u.exec(profile.trim())?.[0];
@@ -686,7 +697,7 @@ async function processConversation(key, items, active) {
     }
     // Keep a bounded transcript of original text. Media descriptions and voice
     // transcripts are available to the live Typebot session only.
-    const historyText = useGemini ? [allText, ...media].filter(Boolean).join('\n') :
+    const historyText = useDirectAI ? [allText, ...media].filter(Boolean).join('\n') :
       items.map(item => normalizeText(item.data.text?.body)).filter(Boolean).join('\n');
     stage = 'storage';
     await relayState.consume(items.map(eventId), sessionKey, historyText, context.correlation);
@@ -730,25 +741,25 @@ async function processConversation(key, items, active) {
     let choices = [];
     let name = '';
     let username = '';
-    if (useGemini) {
-      stage = 'gemini';
+    if (useDirectAI) {
+      stage = directProvider;
       const prompt = geminiPromptInStorage
         ? await loadGeminiPrompt(env.SUPABASE_RELAY_URL, env.SUPABASE_RELAY_SECRET_KEY, geminiV23, geminiV32)
         : env.GEMINI_SYSTEM_PROMPT;
       await relayState.fence();
       if (blocked() || stale()) return finish(blocked() || 'superseded');
       bubbles = await geminiReply({
-        apiKey: env.GEMINI_API_KEY, prompt, channel, history, text: allText,
-        model: geminiModel,
+        apiKey: useOpenAIDirect ? env.OPENAI_RELAY_API_KEY : env.GEMINI_API_KEY, prompt, channel, history, text: allText,
+        provider: aiProvider, model: directModel,
         demands, media,
         useDemandAliases: geminiV32,
         ...(firstOpening ? { opening: { nameAvailable: !!firstOpening.name } } : {}),
         ...(structuredDemands ? {
           onDemandPlan: plan => { demandPlan = plan; },
-          onDemandValidation: fields => log('gemini_demand_validation', { ...context, ...fields }),
+          onDemandValidation: fields => log(directProvider + '_demand_validation', { ...context, ...fields }),
         } : {}),
         onUsage: usage => {
-          if (usage) log('gemini_token_usage', { ...context,
+          if (usage) log(directProvider + '_token_usage', { ...context,
             input: usage.promptTokenCount, cached: usage.cachedContentTokenCount || 0,
             output: usage.candidatesTokenCount });
         },
@@ -756,7 +767,7 @@ async function processConversation(key, items, active) {
         onRetry: fields => log('gemini_retry', { ...context, ...fields }),
       });
       if (blocked()) return finish(blocked());
-      log('gemini_processed', { ...context, model: geminiModel, latencyMs: Date.now() - started });
+      log(directProvider + '_processed', { ...context, model: directModel, latencyMs: Date.now() - started });
     } else {
       stage = 'typebot';
       let previous = sessions.get(sessionKey);
@@ -845,12 +856,15 @@ async function processConversation(key, items, active) {
     }
 
     stage = 'control';
-    const required = useGemini || channel === 'instagram' || env.TYPEBOT_REQUIRE_CONTROL === 'true';
+    const required = useDirectAI || channel === 'instagram' || env.TYPEBOT_REQUIRE_CONTROL === 'true';
     const parsed = typebotControls(bubbles, required);
     const { control } = parsed;
     const reason = (geminiV32 && control?.action === 'reply' && parsed.reason === 'typebot_silence_recovered'
       ? undefined : parsed.reason) || (control?.action === 'pause' ? 'typebot_pause_recovered' : undefined);
     let messages = parsed.messages;
+    if (useOpenAIDirect) messages = messages.map(reply => reply.split(/(?<=[.!?])\s+|\n+/u)
+      .filter(part => !/\bsou\s+(?:(?:o próprio|a própria|o|a|um|uma)\s+)?(?:felipe|nutricionista|m[eé]dic[oa]|profissional habilitad[oa])\b/iu.test(part))
+      .join(' ').trim()).filter(Boolean);
     if (geminiV32) {
       const priorReply = history.findLast(turn => turn.reply)?.reply || '';
       const asksNexus = /\b(?:cl[ií]nica|nexus|recep[çc][ãa]o)\b/iu.test(allText) ||
@@ -881,7 +895,7 @@ async function processConversation(key, items, active) {
     const generic = /^pode me explicar melhor o que voc[eê] precisa[?!.…]*$/iu;
     const clarified = messages.filter(text => !generic.test(withoutOpeningGreeting(text)));
     if (clarified.length < messages.length) {
-      log(useGemini ? 'gemini_generic_clarification' : 'typebot_generic_clarification',
+      log(useDirectAI ? directProvider + '_generic_clarification' : 'typebot_generic_clarification',
         { ...context, onlyGeneric: !clarified.length });
       if (clarified.length) messages = clarified;
     }
@@ -976,7 +990,7 @@ async function processConversation(key, items, active) {
   } catch (error) {
     log('conversation_error', {
       ...context, stage, operation, type: error?.name || 'Error',
-      code: stage === 'gemini' ? error?.code || 'gemini_transport_error' : undefined, latencyMs: Date.now() - started,
+      code: ['gemini', 'openai'].includes(stage) ? error?.code || stage + '_transport_error' : undefined, latencyMs: Date.now() - started,
     });
     if (stage === 'storage' && !blocked()) {
       const waiting = pending.get(key) || { items: [], timer: null, due: Date.now() };
@@ -986,7 +1000,7 @@ async function processConversation(key, items, active) {
       active.requeued = true;
       return finish('storage_retry_pending');
     }
-    if (!['typebot', 'gemini'].includes(stage) || blocked() || stale()) {
+    if (!['typebot', 'gemini', 'openai'].includes(stage) || blocked() || stale()) {
       return finish(blocked() || (stale() && !sent ? 'superseded' : stage + '_failed'), { handoffResult, sent });
     }
     try {
@@ -1025,13 +1039,13 @@ async function enqueueIncoming(event, restoredDue) {
   if (!normalizeText(data.text?.body) && !data.media?.length) return skip('empty_input');
   const fixture = geminiFixture(event);
   const mediaNote = geminiV22 && geminiMediaNote(event);
-  if (useGemini && !fixture && !mediaNote) return skip('gemini_fixture_required');
+  if (useDirectAI && !fixture && !mediaNote) return skip(directProvider + '_fixture_required');
   if (mediaNote) {
     // Store only the type. Captions and provider attachment locators are not used in Gemini mode.
     data.text = undefined;
     data.media = data.media.map(({ type }) => ({ type }));
   }
-  if (!useGemini && fixture) return skip('gemini_provider_inactive');
+  if (!useDirectAI && fixture) return skip('gemini_provider_inactive');
   const due = restoredDue ?? Date.now() + DEBOUNCE_MS;
   const owner = relayState.owner;
   if (restoredDue === undefined && !await relayState.accept(eventId(event), event, due, key)) return skip('duplicate');
@@ -1714,10 +1728,10 @@ export const server = createServer(async (req, res) => {
           instagramTestOnly: !IG_ALLOW_ALL,
           typebot: !!(TYPEBOT_API && TYPEBOT_ID),
           aiProvider,
-          ...(useGemini ? { aiModel: geminiModel } : {}),
+          ...(useDirectAI ? { aiModel: directModel, aiPromptSource: geminiPromptInStorage ? 'supabase' : 'environment' } : {}),
           ...(useGemini ? { geminiPromptSource: geminiPromptInStorage ? 'supabase' : 'environment' } : {}),
-          ...(useGemini ? { geminiV22, geminiV23, geminiV32, structuredDemands } : {}),
-          media: !useGemini && !!env.OPENAI_API_KEY,
+          ...(useDirectAI ? { geminiV22, geminiV23, geminiV32, structuredDemands } : {}),
+          media: !useDirectAI && !!env.OPENAI_API_KEY,
           ffmpeg: !!ffmpeg,
           pauseAdmin: !!env.CONVERSATION_ADMIN_TOKEN,
           pausePersistence: supabaseEnabled ? relayState.healthy : !!pauseFile && pauseStorageHealthy,

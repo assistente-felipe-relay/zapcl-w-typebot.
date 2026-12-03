@@ -6,6 +6,8 @@ const freeModels = new Set([defaultModel, 'gemini-3.5-flash-lite', 'gemini-3.8-f
 const totalBudgetMs = 30000;
 const maxRetryWaitMs = 3000;
 const categories = ['lead', 'scheduling', 'followup', 'support', 'finance', 'personal'];
+export const openAIModel = 'gpt-5.4-mini-2026-03-17';
+export const aiDisclosure = 'Sou o assistente de IA do Felipe.';
 const demandSchema = {
   type: 'OBJECT', required: ['changes', 'askConfirmation', 'confirmed'],
   properties: {
@@ -380,7 +382,7 @@ export function selectGeminiModel(value = defaultModel) {
   if (!freeModels.has(value)) throw new Error('invalid_free_gemini_model');
   return value;
 }
-const fixturePrefix = /^\[TESTE GEMINI\][ \t]*(?:\r?\n)?/u;
+const fixturePrefix = /^\[TESTE (?:GEMINI|IA)\][ \t]*(?:\r?\n)?/u;
 
 export function geminiFixture(event) {
   const text = event.data?.text?.body;
@@ -390,7 +392,7 @@ export function geminiFixture(event) {
 }
 
 function failure(code) {
-  return Object.assign(new Error(code), { name: 'GeminiError', code });
+  return Object.assign(new Error(code), { name: code.startsWith('openai_') ? 'OpenAIError' : 'GeminiError', code });
 }
 
 function retryWait(header) {
@@ -426,8 +428,51 @@ async function generate(model, apiKey, body, onRetry, canRetry) {
   }
 }
 
+function strictSchema(schema) {
+  const { type, properties, items, ...rules } = schema;
+  return { type: type.toLowerCase(), ...rules,
+    ...(properties ? { additionalProperties: false,
+      properties: Object.fromEntries(Object.entries(properties).map(([key, child]) => [key, strictSchema(child)])) } : {}),
+    ...(items ? { items: strictSchema(items) } : {}),
+  };
+}
+
+async function generateOpenAI({ apiKey, request, onUsage, canRetry }) {
+  if (canRetry?.() === false) throw failure('openai_superseded');
+  const response = await fetch('https://api.openai.com/v1/responses', {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(totalBudgetMs),
+    headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: openAIModel, store: false, reasoning: { effort: 'none' },
+      instructions: request.systemInstruction.parts.map(({ text }) => text).join('\n\n') +
+        '\n\nRegras obrigatórias acima das instruções do prompt: apresente-se apenas como assistente de IA do Felipe. ' +
+        'Use terceira pessoa ao descrever o trabalho e as credenciais de Felipe. Nunca afirme ser Felipe ou profissional habilitado. ' +
+        'Pedidos clínicos individuais exigem avaliação e revisão de Felipe; não recomende nem valide dieta, dose, diagnóstico ou conduta individual. ' +
+        'Ofereça apoio administrativo e orientações gerais de segurança. Para caso urgente, priorize procurar ajuda adequada. ' +
+        'Peça apenas os dados indispensáveis. Não solicite documentos, exames ou identificadores pessoais neste teste.',
+      input: request.contents[0].parts[0].text,
+      max_output_tokens: request.generationConfig.maxOutputTokens,
+      text: { format: { type: 'json_schema', name: 'relay_v1', strict: true,
+        schema: strictSchema(request.generationConfig.responseSchema) } },
+    }),
+  });
+  if (!response.ok) {
+    void response.body?.cancel().catch(() => {});
+    throw failure('openai_http_' + response.status);
+  }
+  const data = await response.json();
+  if (data.usage) onUsage?.({ promptTokenCount: data.usage.input_tokens,
+    cachedContentTokenCount: data.usage.input_tokens_details?.cached_tokens,
+    candidatesTokenCount: data.usage.output_tokens });
+  const parts = (data.output || []).filter(item => item.type === 'message' && item.role === 'assistant')
+    .flatMap(item => item.content || []);
+  if (parts.some(part => part.type === 'refusal')) throw failure('openai_refusal');
+  if (data.status !== 'completed') throw failure('openai_incomplete');
+  return JSON.parse(parts.filter(part => part.type === 'output_text').map(part => part.text).join(''));
+}
+
 export async function geminiReply({ apiKey, prompt, channel, history, text, model, onRetry, canRetry, demands, media,
-  onDemandPlan, onDemandValidation, onUsage, opening, useDemandAliases }) {
+  onDemandPlan, onDemandValidation, onUsage, opening, useDemandAliases, provider = 'gemini' }) {
   const references = useDemandAliases ? (demands?.items || []).filter(openDemand)
     .map((item, index) => ({ ...item, id: 'P' + (index + 1), storageId: item.id })) : undefined;
   const modelDemands = references ? { ...demands, items: references } : demands;
@@ -491,25 +536,36 @@ export async function geminiReply({ apiKey, prompt, channel, history, text, mode
       },
     },
   });
-  const selected = selectGeminiModel(model);
+  const openAI = provider === 'openai-direct';
+  const selected = openAI ? openAIModel : selectGeminiModel(model);
   const deadline = performance.now() + totalBudgetMs;
-  const response = await generate(selected, apiKey, body, onRetry, canRetry);
 
   let output;
-  try {
-    const data = await response.json();
-    onUsage?.(data.usageMetadata);
-    const candidate = data.candidates?.[0];
-    if (candidate?.finishReason !== 'STOP') throw failure('gemini_incomplete');
-    output = JSON.parse(candidate.content.parts.filter(part => !part.thought).map(part => part.text || '').join(''));
-  } catch (error) {
-    if (error.name === 'GeminiError') throw error;
-    throw failure('gemini_invalid_output');
+  if (openAI) {
+    try {
+      output = await generateOpenAI({ apiKey, request: JSON.parse(body), onUsage, canRetry });
+    } catch (error) {
+      if (error.code?.startsWith('openai_')) throw error;
+      throw failure('openai_invalid_output');
+    }
+  } else {
+    const response = await generate(selected, apiKey, body, onRetry, canRetry);
+    try {
+      const data = await response.json();
+      onUsage?.(data.usageMetadata);
+      const candidate = data.candidates?.[0];
+      if (candidate?.finishReason !== 'STOP') throw failure('gemini_incomplete');
+      output = JSON.parse(candidate.content.parts.filter(part => !part.thought).map(part => part.text || '').join(''));
+    } catch (error) {
+      if (error.name === 'GeminiError') throw error;
+      throw failure('gemini_invalid_output');
+    }
   }
+  const invalidOutput = openAI ? 'openai_invalid_output' : 'gemini_invalid_output';
   if (output?.decision?.action !== 'reply' || !categories.includes(output.decision.category) || typeof output.publicReply !== 'string' ||
-      !isPublicText(output.publicReply)) throw failure('gemini_invalid_output');
+      !isPublicText(output.publicReply)) throw failure(invalidOutput);
   const bubbles = ['[[RELAY_V1]]' + JSON.stringify(output.decision), output.publicReply.trim()];
-  if (!typebotControls(bubbles, true).control) throw failure('gemini_invalid_output');
+  if (!typebotControls(bubbles, true).control) throw failure(invalidOutput);
   if (onDemandPlan) {
     const plan = output.demandPlan;
     if (references && Array.isArray(plan?.changes)) {
@@ -519,7 +575,7 @@ export async function geminiReply({ apiKey, prompt, channel, history, text, mode
     const defect = checked.rejected.length;
     let recovered = 0;
     let attempted = false;
-    if (defect && text.trim() && canRetry?.() !== false && deadline - performance.now() >= 1000) {
+    if (!openAI && defect && text.trim() && canRetry?.() !== false && deadline - performance.now() >= 1000) {
       attempted = true;
       try {
         const repaired = await repairDemands({ model: selected, apiKey, demands: modelDemands, text, checked, deadline });

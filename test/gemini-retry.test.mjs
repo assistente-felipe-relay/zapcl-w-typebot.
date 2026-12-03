@@ -47,6 +47,17 @@ const fail = (status, retryAfter) => () => new Response(null, {
   status, headers: retryAfter ? { 'Retry-After': retryAfter } : {},
 });
 
+test('OpenAI direto encerra recusa ou limite sem expor conteúdo nem repetir a chamada', async t => {
+  const calls = queue(t, [() => Response.json({ status: 'completed', output: [
+    { type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal: 'texto privado' }] },
+  ] }), fail(429)]);
+  const request = { ...input, provider: 'openai-direct' };
+  await assert.rejects(geminiReply(request), { name: 'OpenAIError', message: 'openai_refusal' });
+  await assert.rejects(geminiReply(request), { name: 'OpenAIError', message: 'openai_http_429' });
+  assert.equal(calls.length, 2);
+  assert.equal(String(calls[0].url), 'https://api.openai.com/v1/responses');
+});
+
 test('V3.2 confirma escopo sem resolver e recusa aceite desvinculado', () => {
   const prior = { version: 4, awaiting: true, delivered: true, deliveredRef: 'sent',
     items: [{ id: 'one', text: 'Ajustar almoço', status: 'awaiting_confirmation' },

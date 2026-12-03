@@ -147,6 +147,12 @@ O webhook autenticado reconhece `smb_message_echoes` do número em coexistência
 
 `npm test` executa a conversa simulada pelo relay, com Meta fictícia e banco isolado. Para repetir a conversa com o Gemini, injete em memória `FELIPE_LIVE_PROMPT` com o texto V2.3 e `FELIPE_LIVE_GEMINI_KEY` com uma chave de projeto Free já verificada. Execute `node --test --test-name-pattern='Gemini usa' test/supabase-state.test.mjs`. Essa opção espaça as chamadas reais ao Gemini e preserva as simulações de Meta e Postgres.
 
+### Homologação V3.2 com OpenAI direta
+
+Com credencial de projeto exclusiva e orçamento autorizado, use `AI_PROVIDER=openai-direct`, `OPENAI_RELAY_API_KEY` como segredo do Render e `OPENAI_RELAY_BILLING_AUTHORIZED=true`. O modelo fixado é `gpt-5.4-mini-2026-03-17`. O motor reutiliza o objeto privado `felipe-gemini/prompt-v32-final.md`, a memória, as pendências e o contrato da V3.2. A identificação de IA e os limites clínicos são aplicados pelo relay sem editar o prompt privado.
+
+Mantenha `ALLOW_ALL_CONTACTS=false`, `INSTAGRAM_ALLOW_ALL_CONTACTS=false`, `HANDOFF_ENABLED=false` e `NOTIFICATION_DRY_RUN=true`. A homologação recebe exemplos fictícios de contatos autorizados com `[TESTE IA]` ou o prefixo antigo. O envio automático de arquivos ao modelo permanece desativado. A Responses API usa Structured Outputs e `store: false`, com memória no Supabase. Antes de autorizar dados reais, revise a retenção do fornecedor, a retenção de pendências abertas, a base legal e o fluxo de revisão profissional. Para rollback, restaure `AI_PROVIDER=gemini` e a configuração anterior. [Controles de dados da OpenAI](https://developers.openai.com/api/docs/guides/your-data)
+
 `GEMINI_STRUCTURED_DEMANDS=true` usa um plano privado na mesma geração Gemini para criar ou atualizar cada solicitação, inclusive rascunhos com detalhes faltantes. Ele nunca segue para a Meta. O relay valida IDs e confirmações, mantém itens anteriores, grava a versão antes da resposta e só publica o resumo após o aceite da escrita. O contrato Typebot e o objeto de prompt ativo permanecem. Para rollback, desative a variável e publique a revisão estável.
 
 Os roteiros de conversas estão em `test/fixtures/gemini-conversations.json`. Na execução opt-in, `FELIPE_LIVE_SELECTION` aceita IDs separados por vírgula, `FELIPE_LIVE_PACE` ajusta a cadência em milissegundos e `FELIPE_LIVE_ARTIFACT` recebe evidências agregadas por cenário. Um 429 encerra a rodada após gravar o progresso. O ensaio modular opcional usa `FELIPE_LIVE_MODULES` e não altera o carregamento em produção.
