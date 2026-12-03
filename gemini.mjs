@@ -118,12 +118,15 @@ export function applyDemandPlan(previous, plan, text, sourceIds, now = Date.now(
   const onlyStatus = confirmScope && /\b(?:ainda est[aá] pendente|continua pendente|j[aá] foi (?:resolvido|conclu[ií]do)|o que (?:ainda falta|continua pendente))\b/iu.test(text) &&
     !/\b(?:tamb[eé]m|al[eé]m disso|acrescente|refa[çc]a|reabra|quero que|pe[çc]a)\b/iu.test(text);
   const humanRequest = /\b(?:contraproposta|recado|pe[çc]a ao felipe|para (?:o )?felipe (?:verificar|avaliar|conferir))\b/iu.test(text);
+  const commercialOnly = confirmScope && (['lead', 'scheduling'].includes(plan.publicCategory) ||
+    /\b(?:consulta|agendar|presencial|online|pre[çc]o|quanto custa|emagrecer|ganhar massa|freguesia|estrada da g[áa]vea)\b/iu.test(text)) &&
+    !/\b(?:ajust[ae]r?|revis[ae]r?|corrigir|emprestar|acesso|n[ãa]o (?:abre|funciona)|pagamento|comprovante|recado|pe[çc]a|pedido pessoal)\b/iu.test(text);
   let changed = false;
   for (const [position, change] of plan.changes.entries()) {
     if (onlyStatus) continue;
-    const value = change.text.trim();
-    if (confirmScope && !change.id && !humanRequest && ['lead', 'scheduling'].includes(change.category) &&
-        /\b(?:objetivo|interesse|prefer[eê]ncia|modalidade|disponibilidade|agendamento|hor[áa]rio|valor(?:es)?|atendimento online)\b/iu.test(value)) continue;
+    const value = confirmScope ? naturalDemand(change.text) : change.text.trim();
+    if (confirmScope && !humanRequest && (commercialOnly || ['lead', 'scheduling'].includes(change.category) ||
+        /^(?:(?:informar|verificar|consultar|confirmar|saber|pergunta sobre)\s+)?(?:o[s]?\s+|a[s]?\s+)?(?:objetivo|interesse|prefer[eê]ncia|modalidade|disponibilidade|agendamento|hor[áa]rio|valor|pre[çc]o|ganhar massa|emagrecer|perder (?:peso|gordura)|atendimento (?:online|presencial))\b/iu.test(value))) continue;
     const found = items.findIndex(item => open(item) && (change.id ? item.id === change.id : normalized(item.text) === normalized(value)));
     const current = items[found];
     const status = change.needsDetails ? 'awaiting_details' : 'awaiting_confirmation';
@@ -142,13 +145,37 @@ export function applyDemandPlan(previous, plan, text, sourceIds, now = Date.now(
   const active = items.filter(open);
   const readySummary = confirmScope && changed && !plan.incomplete &&
     (previous?.confirmedAt || active.every(item => item.status !== 'awaiting_details'));
-  const awaiting = !!active.length && (plan.askConfirmation || readySummary) &&
+  const awaiting = !!active.length && (!commercialOnly || humanRequest) && (plan.askConfirmation || readySummary) &&
     active.some(item => item.status === 'awaiting_confirmation' || (confirmScope && item.status === 'awaiting_details' && !item.scopeConfirmedAt)) &&
     (confirmScope || active.every(item => item.status !== 'awaiting_details'));
   if (!changed && !approved && !awaiting) return undefined;
-  return { items, summary: active.map((item, i) => (i + 1) + '. ' + item.text).join('\n'),
+  return { items, summary: active.map((item, i) => (i + 1) + '. ' + (confirmScope ? naturalDemand(item.text) : item.text)).join('\n'),
     version: (previous?.version || 0) + 1, retainOpen: true, awaiting, delivered: false, updatedAt: now,
     ...(approved && !changed ? { confirmedAt: now } : {}) };
+}
+
+export function naturalDemand(text) {
+  const body = text.trim().replace(/^(?:o\s+|a\s+)?(?:contato|usu[aá]ri[oa]|cliente|alun[oa])\s+(?:(?:pede|solicita|quer)\s+(?:que\s+(?:o\s+)?Felipe\s+|para\s+)?|(?:relata|informou|informa|apresenta)\s+)/iu, '')
+    .replace(/^(?:ajuste|revis[ãa]o)\s+(?:da|do|de)\s+/iu, match => /^ajuste/iu.test(match) ? 'Ajustar ' : 'Revisar ');
+  return body.replace(/^\p{L}/u, letter => letter.toUpperCase());
+}
+
+export function humanizedOpening(reply, name) {
+  const body = reply.trim().replace(/^(?:oi+|ol[áa]|opa)[!,.:]\s*/iu, '')
+    .replace(/^(?:tudo bem(?: (?:com voc[eê]|contigo))?|como (?:voc[eê] (?:est[aá]|t[áa])|vai)(?: hoje)?)\?\s*/iu, '')
+    .replace(/^como posso (?:te )?chamar\?\s*/iu, '');
+  return ['Tudo bem?', name ? '' : 'Como posso te chamar?', body].filter(Boolean).join(' ');
+}
+
+export const nexusNumber = '(21) 97061-7018';
+
+export function withoutInitialPriceDeflection(reply, text, history) {
+  const price = /\b(?:pre[çc]o|valor(?:es)?|quanto (?:custa|fica))\b/iu;
+  if (!price.test(text) || history.some(turn => price.test(turn.text || '')) ||
+      /\b(?:s[oó]|apenas|somente|insisto)\b.{0,35}\b(?:valor|pre[çc]o|quanto custa)\b/iu.test(text) ||
+      geminiAllowsNexusContact(text)) return reply;
+  return reply.split(/(?<=[.!?])\s+|\n+/u).filter(part =>
+    !/recep[çc][ãa]o|cl[ií]nica|R\$|\b(?:reais|valores|pre[çc]os?)\b|wa\.me|97061/iu.test(part)).join(' ').trim();
 }
 
 export function confirmDeliveredDemandSummary(previous, text, now = Date.now()) {
@@ -217,7 +244,7 @@ export function geminiAllowsNexusContact(text, lastReply = '') {
   if (negative.test(text)) return false;
   if (request.test(text)) return true;
   const offer = /\bquer\b[^?\n]{0,85}\b(?:contato|n[úu]mero|link|whatsapp)\b[^?\n]*\?/iu;
-  return offer.test(lastReply) && /^(?:sim|pode|manda|claro|quero)(?:[,]?\s+(?:mandar|manda|sim|por favor))?[.!\s]*$/iu.test(text.trim());
+  return offer.test(lastReply) && /^(?:sim|pode|manda|claro|quero)(?:[,]?\s+(?:mandar|manda|passar|enviar|sim|por favor))?(?:\s+(?:o\s+)?(?:n[úu]mero|contato|whatsapp|telefone))?[.!\s]*$/iu.test(text.trim());
 }
 
 function pendingCategory(text, category) {
@@ -331,7 +358,7 @@ export async function loadGeminiPrompt(url, secretKey, v23 = false, v32 = false)
   try {
     const base = new URL(url);
     if (base.protocol !== 'https:') throw new Error();
-    const object = v32 ? 'felipe-gemini/prompt-v32.md' : v23 ? 'felipe-gemini/prompt-v23.md' : geminiPromptObject;
+    const object = v32 ? 'felipe-gemini/prompt-v32-final.md' : v23 ? 'felipe-gemini/prompt-v23.md' : geminiPromptObject;
     const path = '/storage/v1/object/authenticated/' + object;
     const headers = { apikey: secretKey };
     if (secretKey.startsWith('eyJ')) headers.Authorization = 'Bearer ' + secretKey;

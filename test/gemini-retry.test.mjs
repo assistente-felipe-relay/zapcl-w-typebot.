@@ -2,7 +2,23 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { applyDemandPlan, geminiAllowsNexusContact, geminiMediaNote, geminiReply, geminiSocialSilence, humanDemandProgress, loadGeminiPrompt,
   confirmDeliveredDemandSummary, hasUnambiguousSummaryContext, pendingFromReply, withVerifiedCommercialLocations, withoutEarlyCommercialOffer,
-  withoutGeminiIntroduction, withoutGeminiOperationalClaims, withoutGeminiSummaryQuestion } from '../gemini.mjs';
+  humanizedOpening, withoutInitialPriceDeflection, withoutGeminiIntroduction, withoutGeminiOperationalClaims, withoutGeminiSummaryQuestion } from '../gemini.mjs';
+
+test('V3.2 acolhe e separa qualificação de pedidos reais em um lote misto', () => {
+  assert.equal(humanizedOpening('Oi! Tudo bem? Qual seu objetivo?', 'Lina'), 'Tudo bem? Qual seu objetivo?');
+  assert.equal(humanizedOpening('Me conta seu objetivo.', ''), 'Tudo bem? Como posso te chamar? Me conta seu objetivo.');
+  assert.equal(withoutInitialPriceDeflection('A recepção informa os valores. Qual seu objetivo?', 'Quanto custa a consulta?', []), 'Qual seu objetivo?');
+  assert.equal(geminiAllowsNexusContact('Sim, pode passar o número.', 'Quer que eu te passe o número da clínica?'), true);
+  const plan = { publicCategory: 'lead', askConfirmation: true, confirmed: false, changes: [
+    { id: '', category: 'support', text: 'Contato quer ganhar massa', needsDetails: false },
+    { id: '', category: 'scheduling', text: 'Contato quer atendimento online', needsDetails: false },
+  ] };
+  assert.equal(applyDemandPlan(undefined, plan, 'Quero ganhar massa e prefiro online.', ['evt'], 1, true), undefined);
+  const mixed = applyDemandPlan(undefined, { ...plan, changes: [...plan.changes,
+    { id: '', category: 'support', text: 'Contato solicita revisão do treino de quatro dias', needsDetails: false },
+  ] }, 'Prefiro online. Pode revisar o treino de quatro dias?', ['evt'], 2, true);
+  assert.deepEqual(mixed.items.map(item => item.text), ['Revisar treino de quatro dias']);
+});
 
 const input = { apiKey: 'fake-key', prompt: 'Teste fictício', channel: 'whatsapp', history: [], text: 'Teste' };
 const ok = () => Response.json({
@@ -264,7 +280,7 @@ test('lê o prompt privado integral, recarrega alterações e sinaliza indisponi
   assert.equal(calls[0].options.headers.apikey, 'sb_secret_fake');
   assert.equal(calls[0].options.redirect, 'error');
   assert.equal(await loadGeminiPrompt(url, 'sb_secret_fake', true, true), prompt);
-  assert.equal(calls[4].url.href, url + '/storage/v1/object/authenticated/felipe-gemini/prompt-v32.md');
+  assert.equal(calls[4].url.href, url + '/storage/v1/object/authenticated/felipe-gemini/prompt-v32-final.md');
 });
 
 test('503 tem uma retentativa no mesmo modelo, sem alterar o prompt, o lote ou a chave', async t => {

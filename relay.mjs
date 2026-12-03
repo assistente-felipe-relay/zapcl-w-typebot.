@@ -6,6 +6,7 @@ import { greetingFor, withoutOpeningGreeting } from './daily-greeting.mjs';
 import { geminiAllowsNexusContact, geminiFixture, geminiMediaNote, geminiReply, geminiSocialSilence, loadGeminiPrompt,
   applyDemandPlan, confirmDeliveredDemandSummary, hasUnambiguousSummaryContext, humanDemandProgress, pendingFromReply, selectGeminiModel,
   withVerifiedCommercialLocations, withoutEarlyCommercialOffer, withoutGeminiIntroduction,
+  humanizedOpening, nexusNumber, withoutInitialPriceDeflection,
   withoutGeminiOperationalClaims, withoutGeminiSummaryQuestion } from './gemini.mjs';
 import { SupabaseState } from './supabase-state.mjs';
 import { RelayState, acquireWriter, atomicWrite } from './relay-state.mjs';
@@ -631,7 +632,8 @@ async function processConversation(key, items, active) {
           .replace(/^\p{L}/u, letter => letter.toUpperCase()) : part).filter(Boolean))].join('\n\n');
       const greeting = firstOpening?.name ? phrase + ', ' + firstOpening.name : phrase;
       if (reserved && firstOpening?.name) localGreeting = greeting;
-      publicText = reserved ? greeting + '!' + (body ? '\n\n' + body : '') :
+      const openingBody = geminiV32 && firstOpening ? humanizedOpening(body, firstOpening.name) : body;
+      publicText = reserved || (geminiV32 && firstOpening) ? greeting + '!' + (openingBody ? '\n\n' + openingBody : '') :
         body || 'Como posso ajudar?';
     }
     const limit = channel === 'instagram' ? 1000 : 4096;
@@ -849,8 +851,22 @@ async function processConversation(key, items, active) {
     const reason = (geminiV32 && control?.action === 'reply' && parsed.reason === 'typebot_silence_recovered'
       ? undefined : parsed.reason) || (control?.action === 'pause' ? 'typebot_pause_recovered' : undefined);
     let messages = parsed.messages;
-    if (geminiV32) messages = messages.map(reply =>
-      withoutEarlyCommercialOffer(withVerifiedCommercialLocations(reply), allText, history)).filter(Boolean);
+    if (geminiV32) {
+      const priorReply = history.findLast(turn => turn.reply)?.reply || '';
+      const asksNexus = /\b(?:cl[ií]nica|nexus|recep[çc][ãa]o)\b/iu.test(allText) ||
+        /\b(?:consulta|cl[ií]nica|nexus|presencial|agendar)\b/iu.test(priorReply);
+      if (geminiAllowsNexusContact(allText, priorReply) &&
+          (asksNexus || /\bquer\b[^?\n]*\bn[úu]mero\b[^?\n]*\?/iu.test(priorReply))) {
+        messages = ['Pode chamar nesse número: ' + nexusNumber + '.'];
+      } else {
+        messages = messages.map(reply => withoutInitialPriceDeflection(
+          withoutEarlyCommercialOffer(withVerifiedCommercialLocations(reply), allText, history), allText, history)
+          .replace(/(?:https?:\/\/)?(?:www\.)?wa\.me\/5521970617018\b/giu, nexusNumber)).filter(Boolean);
+        if (!messages.length && /quanto (?:custa|fica)|\b(?:pre[çc]o|valor)\b/iu.test(allText)) {
+          messages = ['Me conta, o que você quer melhorar com o acompanhamento?'];
+        }
+      }
+    }
     if (geminiV22) messages = messages.map(text => withoutGeminiIntroduction(text, allText, geminiV23)).filter(Boolean);
     if (structuredDemands) messages = messages.map(withoutGeminiOperationalClaims).filter(Boolean);
     if (geminiV22 && !geminiAllowsNexusContact(allText, history.findLast(turn => turn.reply)?.reply)) {
@@ -858,7 +874,7 @@ async function processConversation(key, items, active) {
       if (messages.some(text => nexusContact.test(text))) {
         messages = messages.flatMap(text => text.split(/(?<=[.!?])\s+|\n+/u))
           .filter(part => !nexusContact.test(part));
-        if (!messages.length) messages.push('Quer que eu te mande o contato da Nexus?');
+        if (!messages.length && !geminiV32) messages.push('Quer que eu te mande o contato da Nexus?');
         log('nexus_contact_suppressed', context);
       }
     }
@@ -917,8 +933,9 @@ async function processConversation(key, items, active) {
     if (addAudioHint) messages.push('Se puder, envie as próximas dúvidas por escrito.');
     if (geminiV22 && control && (!geminiV23 || !socialTurn)) {
       demandUpdate = structuredDemands
-        ? applyDemandPlan(demands, geminiV32 && !hasUnambiguousSummaryContext(history)
-          ? { ...demandPlan, confirmed: false } : demandPlan, allText, items.map(eventId), Date.now(), geminiV32)
+        ? applyDemandPlan(demands, geminiV32
+          ? { ...demandPlan, publicCategory: control.category, confirmed: demandPlan.confirmed && hasUnambiguousSummaryContext(history) }
+          : demandPlan, allText, items.map(eventId), Date.now(), geminiV32)
         : pendingFromReply(demands, allText, messages.join('\n'), items.map(eventId), control.category, Date.now(), geminiV23);
       const imageEvents = items.filter(item => item.data.media?.some(value => value.type === 'image'));
       if (imageEvents.length && demands?.items.length === 1 &&
@@ -937,11 +954,12 @@ async function processConversation(key, items, active) {
           messages = ['Resumo para o Felipe:\n' + demandUpdate.summary];
         } else if (demandUpdate.awaiting && (demandUpdate.inferred || geminiV23)) {
           const reply = (geminiV32 ? messages.filter(message => message !== TURN_RETRY_TEXT) : messages).join('\n');
-          const contextText = structuredDemands ? withoutGeminiSummaryQuestion(reply) : geminiV23 && !demandUpdate.inferred
+          const contextText = geminiV32 ? withoutGeminiSummaryQuestion(reply.split(/(?:^|\n)\s*(?:s[oó] pra confirmar|resumo|1[.)])/iu)[0]) :
+            structuredDemands ? withoutGeminiSummaryQuestion(reply) : geminiV23 && !demandUpdate.inferred
             ? reply.split(/\r?\n(?=\s*1[.)]\s)/u)[0]
             : reply.split(/(?<=[.!?])\s+/u).filter(part => !part.endsWith('?')).join(' ');
           messages = [[contextText, 'Só pra confirmar os pedidos:', demandUpdate.summary,
-            geminiV23 ? 'É isso? Tem mais alguma solicitação?' : 'É isso?'].filter(Boolean).join('\n')];
+            geminiV32 ? 'É isso? Tem mais alguma coisa?' : geminiV23 ? 'É isso? Tem mais alguma solicitação?' : 'É isso?'].filter(Boolean).join('\n')];
         }
         log('pending_summary_saved', { ...context, version: demandUpdate.version,
           items: demandUpdate.items.length, confirmed: demandUpdate.items.filter(item => item.status === 'confirmed').length });

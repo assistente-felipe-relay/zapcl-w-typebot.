@@ -721,6 +721,39 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   await db.exec('delete from relay_private.records');
   process.env.GEMINI_STRUCTURED_DEMANDS = 'true';
   process.env.GEMINI_V32_ENABLED = 'true';
+  process.env.GEMINI_V31_OPENING = 'true';
+  await boot();
+  const commercialStart = sends.length;
+  output = { decision: { category: 'lead', action: 'reply' },
+    publicReply: 'A recepção informa os preços. Me conta, o que você quer melhorar?',
+    demandPlan: { askConfirmation: true, confirmed: false, changes: [
+      { id: 'NOVO', text: 'Contato solicita preço da consulta', category: 'support', needsDetails: false },
+    ] } };
+  await post('final-open-price', '[TESTE GEMINI] Oi! Quanto custa a consulta?', 'whatsapp', 'text', sender, 'Lina Exemplo');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === commercialStart + 1);
+  assert.match(sends.at(-1), /^(?:Bom dia|Boa tarde|Boa noite), Lina![\s\S]*Tudo bem\?[\s\S]*o que você quer melhorar/);
+  assert.doesNotMatch(sends.at(-1), /recepção|preços|confirmar os pedidos/iu);
+  output = { decision: { category: 'lead', action: 'reply' }, publicReply: 'Quer que eu te passe o número da clínica?',
+    demandPlan: { askConfirmation: false, confirmed: false, changes: [] } };
+  await post('final-commercial-ready', '[TESTE GEMINI] Quero agendar na Estrada da Gávea.');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === commercialStart + 2);
+  assert.doesNotMatch(sends.at(-1), /Tudo bem|Lina|97061/u);
+  output.publicReply = 'Aqui vai: https://wa.me/5521970617018';
+  await post('final-commercial-accept', '[TESTE GEMINI] Sim, pode passar o número.');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === commercialStart + 3);
+  assert.equal(sends.at(-1), 'Pode chamar nesse número: (21) 97061-7018.');
+  output.publicReply = 'Sim, também tem atendimento online.';
+  await post('final-commercial-continuity', '[TESTE GEMINI] Também atende online?');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === commercialStart + 4);
+  assert.match(sends.at(-1), /atendimento online/);
+  assert.equal(calls.at(-1).pendencias?.length ?? 0, 0);
+  await stop();
+  delete process.env.GEMINI_V31_OPENING;
+  await db.exec('delete from relay_private.records');
   await boot();
   const beforeV32 = sends.length;
   output = { decision: { category: 'support', action: 'reply' }, publicReply: 'Boa!',
