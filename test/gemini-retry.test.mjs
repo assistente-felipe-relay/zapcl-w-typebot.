@@ -18,6 +18,9 @@ test('V3.2 acolhe e separa qualificação de pedidos reais em um lote misto', ()
     { id: '', category: 'support', text: 'Contato solicita revisão do treino de quatro dias', needsDetails: false },
   ] }, 'Prefiro online. Pode revisar o treino de quatro dias?', ['evt'], 2, true);
   assert.deepEqual(mixed.items.map(item => item.text), ['Revisar treino de quatro dias']);
+  assert.equal(applyDemandPlan(mixed, { ...plan, publicCategory: 'support', changes: [
+    { id: '', category: 'support', text: 'Contato relata que concluiu a revisão do treino', needsDetails: false },
+  ] }, 'Concluí a revisão do treino e o ajuste da dieta.', ['report'], 3, true), undefined);
 });
 
 const input = { apiKey: 'fake-key', prompt: 'Teste fictício', channel: 'whatsapp', history: [], text: 'Teste' };

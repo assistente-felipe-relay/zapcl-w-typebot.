@@ -118,12 +118,14 @@ export function applyDemandPlan(previous, plan, text, sourceIds, now = Date.now(
   const onlyStatus = confirmScope && /\b(?:ainda est[aá] pendente|continua pendente|j[aá] foi (?:resolvido|conclu[ií]do)|o que (?:ainda falta|continua pendente))\b/iu.test(text) &&
     !/\b(?:tamb[eé]m|al[eé]m disso|acrescente|refa[çc]a|reabra|quero que|pe[çc]a)\b/iu.test(text);
   const humanRequest = /\b(?:contraproposta|recado|pe[çc]a ao felipe|para (?:o )?felipe (?:verificar|avaliar|conferir))\b/iu.test(text);
+  const completedReport = confirmScope && /^(?:eu\s+)?(?:j[áa]\s+)?(?:emprestei|conclu[ií]|resolvi|finalizei|ajustei|corrigi)(?!\p{L})/iu.test(text.trim()) &&
+    !/[?\n]|\b(?:pode|poderia|por favor|quero que|pe[çc]a|preciso que)\b/iu.test(text);
   const commercialOnly = confirmScope && (['lead', 'scheduling'].includes(plan.publicCategory) ||
     /\b(?:consulta|agendar|presencial|online|pre[çc]o|quanto custa|emagrecer|ganhar massa|freguesia|estrada da g[áa]vea)\b/iu.test(text)) &&
     !/\b(?:ajust[ae]r?|revis[ae]r?|corrigir|emprestar|acesso|n[ãa]o (?:abre|funciona)|pagamento|comprovante|recado|pe[çc]a|pedido pessoal)\b/iu.test(text);
   let changed = false;
   for (const [position, change] of plan.changes.entries()) {
-    if (onlyStatus) continue;
+    if (onlyStatus || completedReport) continue;
     const value = confirmScope ? naturalDemand(change.text) : change.text.trim();
     if (confirmScope && !humanRequest && (commercialOnly || ['lead', 'scheduling'].includes(change.category) ||
         /^(?:(?:informar|verificar|consultar|confirmar|saber|pergunta sobre)\s+)?(?:o[s]?\s+|a[s]?\s+)?(?:objetivo|interesse|prefer[eê]ncia|modalidade|disponibilidade|agendamento|hor[áa]rio|valor|pre[çc]o|ganhar massa|emagrecer|perder (?:peso|gordura)|atendimento (?:online|presencial))\b/iu.test(value))) continue;
@@ -145,7 +147,7 @@ export function applyDemandPlan(previous, plan, text, sourceIds, now = Date.now(
   const active = items.filter(open);
   const readySummary = confirmScope && changed && !plan.incomplete &&
     (previous?.confirmedAt || active.every(item => item.status !== 'awaiting_details'));
-  const awaiting = !!active.length && (!commercialOnly || humanRequest) && (plan.askConfirmation || readySummary) &&
+  const awaiting = !!active.length && !completedReport && (!commercialOnly || humanRequest) && (plan.askConfirmation || readySummary) &&
     active.some(item => item.status === 'awaiting_confirmation' || (confirmScope && item.status === 'awaiting_details' && !item.scopeConfirmedAt)) &&
     (confirmScope || active.every(item => item.status !== 'awaiting_details'));
   if (!changed && !approved && !awaiting) return undefined;
