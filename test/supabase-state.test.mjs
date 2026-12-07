@@ -428,7 +428,7 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   let output = {decision: {category: 'support', action: 'reply'}, publicReply: 'Resposta do teste'};
   const http = useFetch(t, async (target, options) => {
     const address = new URL(target);
-    if (address.origin === url && address.pathname.endsWith('/prompt-v32-final.md')) return new Response(prompt);
+    if (address.origin === url && address.pathname.endsWith('/prompt-v32-openai.md')) return new Response(prompt);
     if (address.origin === url) return rpc(target, options);
     if (address.origin === 'https://api.openai.com') {
       const request = JSON.parse(options.body);
@@ -828,10 +828,38 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   await eventually(() => sends.length === beforeOpenAI + 2);
   assert.equal(calls.at(-1).canal, 'instagram');
   assert.equal(calls.at(-1).pendencias, undefined);
+  const ignoreInstagram = JSON.stringify({ object: 'instagram', entry: [{ id: '500', messaging: [
+    { sender: { id: '500' }, recipient: { id: sender }, timestamp: Date.now(),
+      message: { mid: 'instagram-own-echo', is_echo: true, text: '[TESTE IA] Já resolvi o treino.' } },
+    { sender: { id: sender }, recipient: { id: '500' }, timestamp: Date.now(),
+      reaction: { mid: 'reaction-only', action: 'react' } },
+  ], changes: [{ field: 'comments', value: { text: '[TESTE IA] Comentário público' } }] }] });
+  const ignored = await http(base + '/webhook/instagram', { method: 'POST', body: ignoreInstagram,
+    headers: { 'x-hub-signature-256': 'sha256=' + createHmac('sha256', appSecret).update(ignoreInstagram).digest('hex') } });
+  assert.equal(ignored.status, 200);
+  await ignored.text();
+  t.mock.timers.tick(20001);
+  assert.equal(sends.length, beforeOpenAI + 2);
   await post('openai-next', '[TESTE IA] Entendi. E amanhã?');
   t.mock.timers.tick(20001);
   await eventually(() => sends.length === beforeOpenAI + 3);
   assert.doesNotMatch(sends.at(-1), /Sou o assistente de IA do Felipe/);
+  const beforeMediaCalls = calls.length;
+  for (const [i, type] of ['audio', 'image', 'video'].entries()) {
+    await post('openai-media-' + type, '', 'whatsapp', type);
+    t.mock.timers.tick(20001);
+    await eventually(() => sends.length === beforeOpenAI + 4 + i);
+    assert.match(sends.at(-1), /assistente de IA do Felipe/);
+    if (type === 'audio') {
+      assert.match(sends.at(-1), /Felipe evita áudios/);
+      assert.doesNotMatch(sends.at(-1), /registrar|posterior|vai ouvir/iu);
+    } else assert.match(sends.at(-1), /Não consigo analisar essa mídia/);
+  }
+  assert.equal(calls.length, beforeMediaCalls);
+  await post('openai-nexus-number', '[TESTE IA] Qual é o número da Clínica Nexus?');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === beforeOpenAI + 7);
+  assert.equal(sends.at(-1), '(21) 97061-7018');
   await stop();
   process.env.AI_PROVIDER = 'gemini';
   delete process.env.OPENAI_RELAY_API_KEY;

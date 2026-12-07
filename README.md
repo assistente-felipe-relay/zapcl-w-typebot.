@@ -149,7 +149,7 @@ O webhook autenticado reconhece `smb_message_echoes` do número em coexistência
 
 ### Homologação V3.2 com OpenAI direta
 
-Com credencial de projeto exclusiva e orçamento autorizado, use `AI_PROVIDER=openai-direct`, `OPENAI_RELAY_API_KEY` como segredo do Render e `OPENAI_RELAY_BILLING_AUTHORIZED=true`. O modelo fixado é `gpt-5.4-mini-2026-03-17`. O motor reutiliza o objeto privado `felipe-gemini/prompt-v32-final.md`, a memória, as pendências e o contrato da V3.2. A identificação de IA e os limites clínicos são aplicados pelo relay sem editar o prompt privado.
+Com credencial de projeto exclusiva e orçamento autorizado, use `AI_PROVIDER=openai-direct`, `OPENAI_RELAY_API_KEY` como segredo do Render e `OPENAI_RELAY_BILLING_AUTHORIZED=true`. O modelo fixado é `gpt-5.4-mini-2026-03-17`. O motor lê a revisão privada `felipe-gemini/prompt-v32-openai.md` e reutiliza a memória, as pendências e o contrato da V3.2.
 
 Mantenha `ALLOW_ALL_CONTACTS=false`, `INSTAGRAM_ALLOW_ALL_CONTACTS=false`, `HANDOFF_ENABLED=false` e `NOTIFICATION_DRY_RUN=true`. A homologação recebe exemplos fictícios de contatos autorizados com `[TESTE IA]` ou o prefixo antigo. O envio automático de arquivos ao modelo permanece desativado. A Responses API usa Structured Outputs e `store: false`, com memória no Supabase. Antes de autorizar dados reais, revise a retenção do fornecedor, a retenção de pendências abertas, a base legal e o fluxo de revisão profissional. Para rollback, restaure `AI_PROVIDER=gemini` e a configuração anterior. [Controles de dados da OpenAI](https://developers.openai.com/api/docs/guides/your-data)
 

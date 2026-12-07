@@ -625,7 +625,7 @@ async function processConversation(key, items, active) {
     let publicText = formatted;
     let reservedDay;
     let localGreeting;
-    if (supabaseEnabled && formatted) {
+    if (supabaseEnabled && formatted && !(useOpenAIDirect && formatted === nexusNumber)) {
       const { day, phrase } = greetingFor(Date.now());
       const reserved = await relayState.reserveGreeting(key, day);
       if (reserved) reservedDay = day;
@@ -644,7 +644,8 @@ async function processConversation(key, items, active) {
         body || 'Como posso ajudar?';
     }
     const limit = channel === 'instagram' ? 1000 : 4096;
-    const disclosure = showAIDisclosure && !publicText.includes(aiDisclosure) ? '\n\n' + aiDisclosure : '';
+    const disclosure = showAIDisclosure && !publicText.includes(aiDisclosure) &&
+      !(useOpenAIDirect && publicText === nexusNumber) ? '\n\n' + aiDisclosure : '';
     const maxBody = limit - disclosure.length;
     const text = (publicText.length <= maxBody ? publicText :
       publicText.slice(0, maxBody - 1).replace(/[\uD800-\uDBFF]$/u, '') + '…') + disclosure;
@@ -713,6 +714,15 @@ async function processConversation(key, items, active) {
       const failure = await sendPublic([greeting]);
       return finish(failure || 'reply_sent', { detail: 'first_contact_greeting', sent });
     }
+    if (useOpenAIDirect && !allText && media.length) {
+      stage = 'send';
+      const audioOnly = items.every(item => item.data.media?.every(attachment => attachment.type === 'audio'));
+      const message = audioOnly
+        ? aiDisclosure + ' Não consigo ouvir áudios. Consegue escrever ou resumir? Pela demanda de atendimentos, o Felipe evita áudios porque eles atrasam as respostas. Por escrito dá pra ajudar mais rápido.'
+        : aiDisclosure + ' Não consigo analisar essa mídia. Consegue explicar por escrito? Se a análise do Felipe for indispensável, posso registrar o pedido, mas o retorno pode demorar mais.';
+      const failure = await sendPublic([message]);
+      return finish(failure || 'reply_sent', { detail: audioOnly ? 'audio_text_request' : 'media_text_request', sent });
+    }
     if (geminiV23 && !allText && items.length === 1 && items[0].data.media?.[0]?.type === 'audio') {
       stage = 'send';
       const failure = await sendPublic(['Não consigo ouvir áudio agora. Consegue resumir por escrito, por favor?']);
@@ -744,7 +754,7 @@ async function processConversation(key, items, active) {
     if (useDirectAI) {
       stage = directProvider;
       const prompt = geminiPromptInStorage
-        ? await loadGeminiPrompt(env.SUPABASE_RELAY_URL, env.SUPABASE_RELAY_SECRET_KEY, geminiV23, geminiV32)
+        ? await loadGeminiPrompt(env.SUPABASE_RELAY_URL, env.SUPABASE_RELAY_SECRET_KEY, geminiV23, geminiV32, useOpenAIDirect)
         : env.GEMINI_SYSTEM_PROMPT;
       await relayState.fence();
       if (blocked() || stale()) return finish(blocked() || 'superseded');
@@ -871,7 +881,7 @@ async function processConversation(key, items, active) {
         /\b(?:consulta|cl[ií]nica|nexus|presencial|agendar)\b/iu.test(priorReply);
       if (geminiAllowsNexusContact(allText, priorReply) &&
           (asksNexus || /\bquer\b[^?\n]*\bn[úu]mero\b[^?\n]*\?/iu.test(priorReply))) {
-        messages = ['Pode chamar nesse número: ' + nexusNumber + '.'];
+        messages = [useOpenAIDirect ? nexusNumber : 'Pode chamar nesse número: ' + nexusNumber + '.'];
       } else {
         messages = messages.map(reply => withoutInitialPriceDeflection(
           withoutEarlyCommercialOffer(withVerifiedCommercialLocations(reply), allText, history), allText, history)
@@ -1594,7 +1604,8 @@ async function receiveInstagram(payload) {
         continue;
       }
       const media = (message.attachments || []).filter(item =>
-        ['audio', 'image', ...(geminiV23 ? ['video', 'file'] : [])].includes(item.type) && typeof item.payload?.url === 'string')
+        ['audio', 'image', ...(geminiV23 ? ['video', 'file'] : [])].includes(item.type) &&
+        typeof item.payload?.url === 'string' && !(useOpenAIDirect && /\.gif(?:[?#]|$)/iu.test(item.payload.url)))
         .map(item => ({ type: item.type, url: item.payload.url }));
       recordIncoming(conversationKey('instagram', IG_ID, sender), timestamp);
       log('message_received', { channel: 'instagram', correlation: idempotencyKey(message.mid), type: message.reply_to?.story ? 'story_reply' : 'direct' });

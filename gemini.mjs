@@ -358,11 +358,12 @@ export function humanDemandProgress(previous, text, reference, now = Date.now())
     updatedAt: now, retainOpen: true };
 }
 
-export async function loadGeminiPrompt(url, secretKey, v23 = false, v32 = false) {
+export async function loadGeminiPrompt(url, secretKey, v23 = false, v32 = false, openAI = false) {
   try {
     const base = new URL(url);
     if (base.protocol !== 'https:') throw new Error();
-    const object = v32 ? 'felipe-gemini/prompt-v32-final.md' : v23 ? 'felipe-gemini/prompt-v23.md' : geminiPromptObject;
+    const object = openAI ? 'felipe-gemini/prompt-v32-openai.md' :
+      v32 ? 'felipe-gemini/prompt-v32-final.md' : v23 ? 'felipe-gemini/prompt-v23.md' : geminiPromptObject;
     const path = '/storage/v1/object/authenticated/' + object;
     const headers = { apikey: secretKey };
     if (secretKey.startsWith('eyJ')) headers.Authorization = 'Bearer ' + secretKey;
