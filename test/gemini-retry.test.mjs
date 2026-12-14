@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { isIrrelevantSolicitation } from '../relay-limits.mjs';
 import { applyDemandPlan, geminiAllowsNexusContact, geminiMediaNote, geminiReply, geminiSocialSilence, humanDemandProgress, loadGeminiPrompt,
   confirmDeliveredDemandSummary, hasUnambiguousSummaryContext, pendingFromReply, withVerifiedCommercialLocations, withoutEarlyCommercialOffer,
   humanizedOpening, withoutInitialPriceDeflection, withoutGeminiIntroduction, withoutGeminiOperationalClaims, withoutGeminiSummaryQuestion } from '../gemini.mjs';
@@ -50,12 +51,38 @@ const fail = (status, retryAfter) => () => new Response(null, {
 test('OpenAI direto encerra recusa ou limite sem expor conteúdo nem repetir a chamada', async t => {
   const calls = queue(t, [() => Response.json({ status: 'completed', output: [
     { type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal: 'texto privado' }] },
-  ] }), fail(429)]);
+  ] }), fail(429), () => { throw new DOMException('simulado', 'TimeoutError'); }]);
   const request = { ...input, provider: 'openai-direct' };
   await assert.rejects(geminiReply(request), { name: 'OpenAIError', message: 'openai_refusal' });
   await assert.rejects(geminiReply(request), { name: 'OpenAIError', message: 'openai_http_429' });
-  assert.equal(calls.length, 2);
+  await assert.rejects(geminiReply(request), { name: 'OpenAIError', message: 'openai_timeout' });
+  assert.equal(calls.length, 3);
   assert.equal(String(calls[0].url), 'https://api.openai.com/v1/responses');
+});
+
+test('ofertas de fornecedores são filtradas sem bloquear o fluxo comercial ou suporte', () => {
+  for (const text of [
+    'Somos uma agência. Oferecemos tráfego pago para sua empresa.',
+    'Gostaria de oferecer uma maquininha com desconto.',
+    'Você foi sorteado! Clique para resgatar.',
+  ]) assert.equal(isIrrelevantSolicitation(text), true);
+  for (const text of [
+    'Quanto custa a consulta?',
+    'Trabalho com marketing e passo o dia sentado. Quero ganhar massa.',
+    'Minha dieta não abre e o aplicativo mostra uma oferta exclusiva.',
+    'Quero marcar uma consulta. Como funciona?',
+  ]) assert.equal(isIrrelevantSolicitation(text), false);
+});
+
+test('OpenAI direto não chama o provedor se a reserva atingiu o limite', async t => {
+  const calls = queue(t, []);
+  await assert.rejects(geminiReply({ ...input, provider: 'openai-direct',
+    reserve: async amount => {
+      assert.ok(amount > 0);
+      return { blocked: 'budget_monthly' };
+    },
+  }), /openai_limit_budget_monthly/);
+  assert.equal(calls.length, 0);
 });
 
 test('V3.2 confirma escopo sem resolver e recusa aceite desvinculado', () => {

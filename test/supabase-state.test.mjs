@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
 import { greetingFor, withoutOpeningGreeting } from '../daily-greeting.mjs';
 import { SupabaseState } from '../supabase-state.mjs';
+import { dailyBudget, monthlyBudget } from '../relay-limits.mjs';
 
 const url = 'https://relay-test.supabase.co';
 const secretKey = 'sb_secret_test_only';
@@ -56,6 +57,45 @@ function useFetch(t, mock) {
 function state(overrides = {}) {
   return new SupabaseState({ url, secretKey, encryptionSecret, log: () => {}, ...overrides });
 }
+
+test('cotas OpenAI são atômicas e sobrevivem a reinício, virada do dia e do mês', async t => {
+  const { rpc } = await database(t);
+  useFetch(t, rpc);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-14T02:50:00Z') });
+  const first = state();
+  await first.maintain();
+  const phone = 'whatsapp:99:fictional';
+  const parallel = await Promise.all(Array.from({ length: 42 }, () => first.reserveGeneration(phone, 1000)));
+  assert.equal(parallel.filter(result => !result.blocked).length, 40);
+  assert.equal(parallel.filter(result => result.blocked === 'contact_daily').length, 2);
+  await first.close();
+  let resumed = state();
+  await resumed.maintain();
+  assert.deepEqual(await resumed.reserveGeneration(phone, 1000), { blocked: 'contact_daily' });
+  const otherChannel = await resumed.reserveGeneration('instagram:500:fictional', dailyBudget - 40000);
+  assert.equal(otherChannel.blocked, undefined);
+  assert.deepEqual(await resumed.reserveGeneration('instagram:500:fictional', 1), { blocked: 'budget_daily' });
+  await resumed.settleGeneration(otherChannel, 10000);
+  assert.equal((await resumed.reserveGeneration('instagram:500:fictional', 1)).blocked, undefined);
+  async function advance(date) {
+    await resumed.close();
+    t.mock.timers.setTime(Date.parse(date));
+    resumed = state();
+    await resumed.maintain();
+  }
+  await advance('2026-12-14T03:10:00Z');
+  assert.equal((await resumed.reserveGeneration(phone, dailyBudget)).blocked, undefined);
+  for (let day = 15; day <= 27; day++) {
+    await advance('2026-12-' + day + 'T03:10:00Z');
+    assert.equal((await resumed.reserveGeneration(phone, dailyBudget)).blocked, undefined);
+  }
+  await advance('2026-12-28T03:10:00Z');
+  assert.equal((await resumed.reserveGeneration(phone, monthlyBudget - 14 * dailyBudget - 50001)).blocked, undefined);
+  assert.deepEqual(await resumed.reserveGeneration(phone, 1), { blocked: 'budget_monthly' });
+  await advance('2027-01-01T03:10:00Z');
+  assert.equal((await resumed.reserveGeneration(phone, dailyBudget)).blocked, undefined);
+  await resumed.close();
+});
 
 test('pendências V2.2 atravessam reinício além da retenção do histórico e por canal', async t => {
   const { db, rpc } = await database(t);
@@ -815,6 +855,11 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
     OPENAI_RELAY_BILLING_AUTHORIZED: 'true' });
   await boot();
   const beforeOpenAI = sends.length;
+  const beforeSpam = calls.length;
+  await post('openai-spam', '[TESTE IA] Somos uma agência e oferecemos tráfego pago para sua empresa.');
+  t.mock.timers.tick(20001);
+  assert.equal(sends.length, beforeOpenAI);
+  assert.equal(calls.length, beforeSpam);
   output = { decision: { category: 'support', action: 'reply' }, publicReply: 'Esse ajuste precisa da revisão do Felipe.',
     demandPlan: { confirmed: false, askConfirmation: false, changes: [] } };
   await post('openai-after-switch', '[TESTE IA] Como está o pedido de almoço?');

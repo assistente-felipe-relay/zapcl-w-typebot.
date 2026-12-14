@@ -3,6 +3,7 @@
 // Relay V3 | Node.js 20+
 
 import { greetingFor, withoutOpeningGreeting } from './daily-greeting.mjs';
+import { isIrrelevantSolicitation } from './relay-limits.mjs';
 import { aiDisclosure, openAIModel, geminiAllowsNexusContact, geminiFixture, geminiMediaNote, geminiReply, geminiSocialSilence, loadGeminiPrompt,
   applyDemandPlan, confirmDeliveredDemandSummary, hasUnambiguousSummaryContext, humanDemandProgress, pendingFromReply, selectGeminiModel,
   withVerifiedCommercialLocations, withoutEarlyCommercialOffer, withoutGeminiIntroduction,
@@ -761,6 +762,13 @@ async function processConversation(key, items, active) {
       bubbles = await geminiReply({
         apiKey: useOpenAIDirect ? env.OPENAI_RELAY_API_KEY : env.GEMINI_API_KEY, prompt, channel, history, text: allText,
         provider: aiProvider, model: directModel,
+        ...(useOpenAIDirect ? {
+          reserve: amount => relayState.reserveGeneration(key, amount).catch(() => {
+            throw Object.assign(new Error('openai_budget_storage_unavailable'), { code: 'openai_budget_storage_unavailable' });
+          }),
+          settle: (reservation, actual) => Promise.resolve(relayState.settleGeneration(reservation, actual))
+            .catch(() => log('openai_budget_settlement_failed', context)),
+        } : {}),
         demands, media,
         useDemandAliases: geminiV32,
         ...(firstOpening ? { opening: { nameAvailable: !!firstOpening.name } } : {}),
@@ -1014,8 +1022,9 @@ async function processConversation(key, items, active) {
       return finish(blocked() || (stale() && !sent ? 'superseded' : stage + '_failed'), { handoffResult, sent });
     }
     try {
-      const failure = await sendPublic([AI_UNAVAILABLE_TEXT]);
-      return finish(failure || 'reply_sent', { detail: stage + '_failed', sent });
+      const limitReached = typeof error?.code === 'string' && error.code.startsWith('openai_limit_');
+      const failure = await sendPublic([limitReached ? 'O limite de atendimento da IA foi atingido por agora.' : AI_UNAVAILABLE_TEXT]);
+      return finish(failure || 'reply_sent', { detail: limitReached ? error.code : stage + '_failed', sent });
     } catch {
       return finish('send_failed', { detail: stage + '_failed', sent });
     }
@@ -1048,6 +1057,7 @@ async function enqueueIncoming(event, restoredDue) {
   if (isPaused(key)) return skip('paused');
   if (!normalizeText(data.text?.body) && !data.media?.length) return skip('empty_input');
   const fixture = geminiFixture(event);
+  if (useDirectAI && isIrrelevantSolicitation(fixture)) return skip('irrelevant_solicitation');
   const mediaNote = geminiV22 && geminiMediaNote(event);
   if (useDirectAI && !fixture && !mediaNote) return skip(directProvider + '_fixture_required');
   if (mediaNote) {

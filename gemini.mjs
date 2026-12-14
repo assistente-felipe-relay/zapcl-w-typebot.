@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isPublicText, typebotControls } from './controls.mjs';
+import { openAICost, reserveOpenAICost } from './relay-limits.mjs';
 
 const defaultModel = 'gemini-3.1-flash-lite';
 const freeModels = new Set([defaultModel, 'gemini-3.5-flash-lite', 'gemini-3.8-flash']);
@@ -438,12 +439,9 @@ function strictSchema(schema) {
   };
 }
 
-async function generateOpenAI({ apiKey, request, onUsage, canRetry }) {
+async function generateOpenAI({ apiKey, request, onUsage, canRetry, reserve, settle }) {
   if (canRetry?.() === false) throw failure('openai_superseded');
-  const response = await fetch('https://api.openai.com/v1/responses', {
-    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(totalBudgetMs),
-    headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
+  const body = JSON.stringify({
       model: openAIModel, store: false, reasoning: { effort: 'none' },
       instructions: request.systemInstruction.parts.map(({ text }) => text).join('\n\n') +
         '\n\nRegras obrigatórias acima das instruções do prompt: apresente-se apenas como assistente de IA do Felipe. ' +
@@ -455,13 +453,29 @@ async function generateOpenAI({ apiKey, request, onUsage, canRetry }) {
       max_output_tokens: request.generationConfig.maxOutputTokens,
       text: { format: { type: 'json_schema', name: 'relay_v1', strict: true,
         schema: strictSchema(request.generationConfig.responseSchema) } },
-    }),
+  });
+  const reservation = await reserve?.(reserveOpenAICost(body, request.generationConfig.maxOutputTokens));
+  if (reservation?.blocked) throw failure('openai_limit_' + reservation.blocked);
+  if (canRetry?.() === false) {
+    if (reservation) await settle?.(reservation, 0);
+    throw failure('openai_superseded');
+  }
+  const response = await fetch('https://api.openai.com/v1/responses', {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(totalBudgetMs),
+    headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
+    body,
   });
   if (!response.ok) {
     void response.body?.cancel().catch(() => {});
     throw failure('openai_http_' + response.status);
   }
   const data = await response.json();
+  const input = data.usage?.input_tokens;
+  const output = data.usage?.output_tokens;
+  const cached = data.usage?.input_tokens_details?.cached_tokens ?? 0;
+  if (reservation && [input, output, cached].every(value => Number.isSafeInteger(value) && value >= 0) && cached <= input) {
+    await settle?.(reservation, openAICost(input, output, cached));
+  }
   if (data.usage) onUsage?.({ promptTokenCount: data.usage.input_tokens,
     cachedContentTokenCount: data.usage.input_tokens_details?.cached_tokens,
     candidatesTokenCount: data.usage.output_tokens });
@@ -473,7 +487,7 @@ async function generateOpenAI({ apiKey, request, onUsage, canRetry }) {
 }
 
 export async function geminiReply({ apiKey, prompt, channel, history, text, model, onRetry, canRetry, demands, media,
-  onDemandPlan, onDemandValidation, onUsage, opening, useDemandAliases, provider = 'gemini' }) {
+  onDemandPlan, onDemandValidation, onUsage, opening, useDemandAliases, provider = 'gemini', reserve, settle }) {
   const references = useDemandAliases ? (demands?.items || []).filter(openDemand)
     .map((item, index) => ({ ...item, id: 'P' + (index + 1), storageId: item.id })) : undefined;
   const modelDemands = references ? { ...demands, items: references } : demands;
@@ -544,9 +558,10 @@ export async function geminiReply({ apiKey, prompt, channel, history, text, mode
   let output;
   if (openAI) {
     try {
-      output = await generateOpenAI({ apiKey, request: JSON.parse(body), onUsage, canRetry });
+      output = await generateOpenAI({ apiKey, request: JSON.parse(body), onUsage, canRetry, reserve, settle });
     } catch (error) {
-      if (error.code?.startsWith('openai_')) throw error;
+      if (typeof error?.code === 'string' && error.code.startsWith('openai_')) throw error;
+      if (['TimeoutError', 'AbortError'].includes(error?.name)) throw failure('openai_timeout');
       throw failure('openai_invalid_output');
     }
   } else {

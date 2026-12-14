@@ -1,5 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { RelayState } from './relay-state.mjs';
+import { greetingFor } from './daily-greeting.mjs';
+import { dailyBudget, dailyGenerations, monthlyBudget } from './relay-limits.mjs';
 
 const DAY = 86400000;
 const sessionRetention = 30 * DAY;
@@ -233,6 +235,38 @@ export class SupabaseState {
 
   contactRef(conversation) {
     return createHmac('sha256', this.encryptionKey).update('contact:').update(conversation).digest('hex');
+  }
+
+  reserveGeneration(conversation, amount) {
+    if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error('invalid_generation_reservation');
+    const now = Date.now();
+    const { day } = greetingFor(now);
+    const dateKey = 'quota:openai:day:' + day;
+    const monthKey = 'quota:openai:month:' + day.slice(0, 7);
+    const contactKey = 'quota:openai:contact:' + day + ':' + this.contactRef(conversation);
+    return this.change(state => {
+      const dayTotal = state.sessions.get(dateKey) || 0;
+      const monthTotal = state.sessions.get(monthKey) || 0;
+      const contactTotal = state.sessions.get(contactKey) || 0;
+      if (contactTotal >= dailyGenerations) return { blocked: 'contact_daily' };
+      if (dayTotal + amount > dailyBudget) return { blocked: 'budget_daily' };
+      if (monthTotal + amount > monthlyBudget) return { blocked: 'budget_monthly' };
+      for (const [key, value, days] of [[dateKey, dayTotal + amount, 2], [monthKey, monthTotal + amount, 35],
+        [contactKey, contactTotal + 1, 2]]) {
+        state.sessions.set(key, value);
+        state.sessionExpiry.set(key, now + days * DAY);
+      }
+      return { dateKey, monthKey, amount };
+    });
+  }
+
+  settleGeneration({ dateKey, monthKey, amount }, actual) {
+    if (!Number.isSafeInteger(actual) || actual < 0 || actual === amount) return;
+    return this.change(state => {
+      for (const key of [dateKey, monthKey]) {
+        if (state.sessions.has(key)) state.sessions.set(key, state.sessions.get(key) + actual - amount);
+      }
+    });
   }
 
   hasGreeted(conversation) {
