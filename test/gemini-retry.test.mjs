@@ -2,6 +2,21 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { isIrrelevantSolicitation } from '../relay-limits.mjs';
 import { relevantMediaContext } from '../media.mjs';
+import { cleanCommercialFragments, withoutInlineDemandSummary } from '../gemini.mjs';
+
+test('preserva frase comercial utilizável e remove lista duplicada da resposta do modelo', () => {
+  assert.equal(cleanCommercialFragments('O acompanhamento é individualizado. Se fizer sentido pra você, eu'), 'O acompanhamento é individualizado.');
+  assert.equal(withoutInlineDemandSummary('Entendi. Ficam dois pontos pro Felipe conferir: 1. Dieta. 2. Treino.'), 'Entendi.');
+});
+
+test('solicitação explícita de WebDiet torna confirmável o item existente mesmo sem flag do modelo', () => {
+  const plan = { changes: [], askConfirmation: false, confirmed: false };
+  const prior = { version: 1, items: [{ id: 'wd', text: 'WebDiet trava no login', status: 'awaiting_details' }] };
+  const result = applyDemandPlan(prior, plan, 'O WebDiet trava no login. Peça ao Felipe para verificar.', ['fake'], 5, true);
+  assert.equal(result.items[0].id, 'wd');
+  assert.equal(result.items[0].status, 'awaiting_confirmation');
+  assert.equal(result.awaiting, true);
+});
 
 test('mídia requer intenção escrita relevante e exclui propaganda e memes', () => {
   assert.equal(relevantMediaContext('Veja a foto do almoço fictício.'), true);

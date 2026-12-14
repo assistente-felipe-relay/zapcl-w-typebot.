@@ -4,7 +4,7 @@
 
 import { greetingFor, withoutOpeningGreeting } from './daily-greeting.mjs';
 import { isIrrelevantSolicitation } from './relay-limits.mjs';
-import { aiDisclosure, openAIModel, geminiAllowsNexusContact, geminiFixture, geminiMediaNote, geminiReply, geminiSocialSilence, loadGeminiPrompt,
+import { aiDisclosure, openAIModel, cleanCommercialFragments, withoutInlineDemandSummary, geminiAllowsNexusContact, geminiFixture, geminiMediaNote, geminiReply, geminiSocialSilence, loadGeminiPrompt,
   applyDemandPlan, confirmDeliveredDemandSummary, hasUnambiguousSummaryContext, humanDemandProgress, pendingFromReply, selectGeminiModel,
   withVerifiedCommercialLocations, withoutEarlyCommercialOffer, withoutGeminiIntroduction,
   humanizedOpening, nexusNumber, withoutInitialPriceDeflection,
@@ -603,6 +603,7 @@ async function processConversation(key, items, active) {
   let demands;
   let demandUpdate;
   let demandPlan;
+  let transcribedAudio = false;
   let socialTurn = false;
   let firstOpening;
   let showAIDisclosure = false;
@@ -710,6 +711,7 @@ async function processConversation(key, items, active) {
               canProcess: () => !blocked() && !stale(),
             });
             if (attachment.type === 'audio' && isIrrelevantSolicitation(interpreted)) continue;
+            if (attachment.type === 'audio') transcribedAudio = true;
             allText += '\n[' + (attachment.type === 'audio' ? 'Transcrição de áudio' : 'Observações da imagem') + '] ' + interpreted;
             const note = media.indexOf(geminiMediaNote(item));
             if (note !== -1) media.splice(note, 1);
@@ -763,6 +765,13 @@ async function processConversation(key, items, active) {
       return finish(failure || 'reply_sent', { detail: 'audio_text_request', sent });
     }
     if (geminiV22) demands = relayState.demands(key);
+    if (useOpenAIDirect && !media.length && demands?.items.length &&
+        demands.items.every(item => ['resolved', 'cancelled'].includes(item.status)) &&
+        /^(?:o que (?:ainda )?falta|o que (?:ainda )?(?:est[aá]|ficou) pendente|tem (?:algo|alguma coisa) pendente)[?.!\s]*$/iu.test(written.trim())) {
+      stage = 'send';
+      const failure = await sendPublic(['Por aqui, não ficou nenhum pedido pendente.']);
+      return finish(failure || 'reply_sent', { detail: 'closed_demand_status', sent });
+    }
     if (geminiV32 && !media.length && demands?.awaiting && demands.delivered &&
         /^(?:k{3,}|h[ae](?:h[ae])+|😂+|🤣+)[.!\s]*$/iu.test(allText.trim())) {
       stage = 'send';
@@ -937,6 +946,27 @@ async function processConversation(key, items, active) {
     }
     if (geminiV22) messages = messages.map(text => withoutGeminiIntroduction(text, allText, geminiV23)).filter(Boolean);
     if (structuredDemands) messages = messages.map(withoutGeminiOperationalClaims).filter(Boolean);
+    if (useOpenAIDirect) {
+      messages = messages.map(cleanCommercialFragments).filter(Boolean);
+      const priceQuestion = /\b(?:quanto custa|qual [eé] o pre[çc]o)\b/iu;
+      if (priceQuestion.test(written) && !history.some(turn => priceQuestion.test(turn.text || '')) &&
+          !messages.includes(nexusNumber) && !messages.some(message => /\?/u.test(message))) {
+        messages.push('Me conta, qual é seu objetivo com o acompanhamento?');
+      }
+      if (transcribedAudio) messages = messages.map(message => message.split(/(?<=[.!?])\s+/u).filter(part =>
+        !/n[ãa]o consigo (?:ouvir|escutar|transcrever)|(?:se voc[eê]|pode|consegue)\s+(?:resumir|transcrever)/iu.test(part)
+      ).join(' ').trim()).filter(Boolean);
+      if (demandPlan?.changes?.length || demandPlan?.askConfirmation) {
+        messages = messages.map(withoutInlineDemandSummary).filter(Boolean);
+      }
+      if (['lead', 'scheduling'].includes(control?.category) &&
+          /\bquero (?:marcar|agendar)\b/iu.test(written) &&
+          /\b(?:estrada da g[áa]vea|freguesia|online)\b/iu.test(written) && /hor[áa]rios/iu.test(written) &&
+          !messages.includes(nexusNumber) &&
+          !messages.some(message => /quer[^?]*\b(?:n[úu]mero|contato|telefone|whatsapp)\b/iu.test(message))) {
+        messages = ['A disponibilidade é combinada com a clínica. Quer que eu te passe o número?'];
+      }
+    }
     if (geminiV22 && !geminiAllowsNexusContact(allText, history.findLast(turn => turn.reply)?.reply)) {
       const nexusContact = /(?:https?:\/\/)?wa\.me\/5521970617018|(?:\+?55\s*)?\(?21\)?\s*97061[\s-]?7018/iu;
       if (messages.some(text => nexusContact.test(text))) {
@@ -1072,7 +1102,8 @@ function eventId(event) {
 }
 
 function fixtureText(event) {
-  return selectiveMedia && event.data.media?.length && typeof event.data.text?.body === 'string'
+  return selectiveMedia && event.data.media?.some(item => ['audio', 'image'].includes(item.type)) &&
+    typeof event.data.text?.body === 'string'
     ? geminiFixture({ data: { type: 'text', text: event.data.text } }) : geminiFixture(event);
 }
 
@@ -1791,7 +1822,7 @@ export const server = createServer(async (req, res) => {
           instagramTestOnly: !IG_ALLOW_ALL,
           typebot: !!(TYPEBOT_API && TYPEBOT_ID),
           aiProvider,
-          ...(useDirectAI ? { aiModel: directModel, aiPromptSource: geminiPromptInStorage ? 'supabase' : 'environment' } : {}),
+          ...(useDirectAI ? { aiModel: directModel, aiPromptSource: geminiPromptInStorage ? 'supabase' : 'environment', selectiveMedia } : {}),
           ...(useGemini ? { geminiPromptSource: geminiPromptInStorage ? 'supabase' : 'environment' } : {}),
           ...(useDirectAI ? { geminiV22, geminiV23, geminiV32, structuredDemands } : {}),
           media: !useDirectAI && !!env.OPENAI_API_KEY,

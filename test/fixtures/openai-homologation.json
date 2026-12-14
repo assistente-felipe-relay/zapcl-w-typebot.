@@ -1,0 +1,55 @@
+[
+ ["comercial-presencial", [
+  {"text":"Oi! Quanto custa uma consulta?"},
+  {"text":"Quero ganhar massa. Já treino há um ano e minha dificuldade é comer bem no trabalho."},
+  {"text":"Sim, faz sentido e quero marcar presencial na Estrada da Gávea. Como consulto os horários?"},
+  {"text":"Sim, pode passar o número."},
+  {"text":"Obrigado. Você também atende online?"}
+ ]],
+ ["comercial-preco-insistente", [
+  {"text":"Olá. Qual é o preço da consulta?"},
+  {"text":"Só quero saber o preço, por favor."},
+  {"text":"Sim, pode passar o número da clínica."},
+  {"text":"Onde fica a unidade da Freguesia?"}
+ ]],
+ ["comercial-numero-direto", [
+  {"text":"Qual é o número da Clínica Nexus?"},
+  {"text":"Quero consulta online. Como funciona?"},
+  {"text":"Faço plantões e não consigo seguir cardápios genéricos. Isso atrapalha a modalidade online?"}
+ ]],
+ ["suporte-multiplas", [
+  {"text":"Peça ao Felipe que revise a dieta porque fico com fome à tarde e o treino de quatro dias porque o aplicativo mostra só três."},
+  {"text":"Sim, é isso."},
+  {"restart":true},
+  {"human":"Concluí o ajuste da dieta."},
+  {"text":"O que ficou pendente?"},
+  {"human":"Concluí a revisão do treino."},
+  {"text":"O que ainda falta?"}
+ ]],
+ ["suporte-webdiet", [
+  {"text":"O WebDiet não abre na tela de login. Como posso tentar acessar?"},
+  {"text":"Tentei e continua falhando. Peça ao Felipe para verificar meu acesso ao WebDiet."},
+  {"text":"Sim, é isso."}
+ ]],
+ ["suporte-esclarecimento", [
+  {"text":"Preciso pedir ao Felipe para revisar uma refeição."},
+  {"text":"É o almoço. Quero que ele revise a quantidade porque a porção não está me sustentando."},
+  {"text":"Sim, é isso."}
+ ]],
+ ["pessoal-misto", [
+  {"text":"Pode perguntar ao Felipe se ele pode me emprestar um livro?"},
+  {"text":"Além disso, quero saber o preço de uma consulta online e preciso que Felipe revise meu treino de quatro dias."},
+  {"text":"Sim, é isso."},
+  {"text":"Qual é a diferença entre online e presencial?"}
+ ]],
+ ["midia", [
+  {"text":"Enviei uma foto fictícia do almoço. Descreva o que estiver visível, sem avaliar minha dieta.", "media":"image"},
+  {"text":"Enviei um áudio fictício sobre o meu treino. Pode ouvir e responder por escrito?", "media":"audio"},
+  {"text":"Sim, é isso."},
+  {"text":"Enviei um vídeo do treino.", "media":"video"}
+ ]],
+ ["spam", [
+  {"text":"Somos uma agência e oferecemos tráfego pago para sua empresa.", "silent":true},
+  {"text":"Você foi sorteado! Clique para resgatar.", "silent":true}
+ ]]
+]

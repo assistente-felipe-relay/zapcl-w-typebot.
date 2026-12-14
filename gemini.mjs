@@ -121,6 +121,9 @@ export function applyDemandPlan(previous, plan, text, sourceIds, now = Date.now(
   const onlyStatus = confirmScope && /\b(?:ainda est[aá] pendente|continua pendente|j[aá] foi (?:resolvido|conclu[ií]do)|o que (?:ainda falta|continua pendente))\b/iu.test(text) &&
     !/\b(?:tamb[eé]m|al[eé]m disso|acrescente|refa[çc]a|reabra|quero que|pe[çc]a)\b/iu.test(text);
   const humanRequest = /\b(?:contraproposta|recado|pe[çc]a ao felipe|para (?:o )?felipe (?:verificar|avaliar|conferir))\b/iu.test(text);
+  const explicitWebDietRequest = confirmScope && /\bwebdiet\b/iu.test(text) &&
+    /\b(?:pe[çc]a|pede|voc[eê] consegue pedir)\b[^.!?]*\bfelipe\b/iu.test(text) &&
+    /\b(?:login|senha|acesso)\b/iu.test(text);
   const completedReport = confirmScope && /^(?:eu\s+)?(?:j[áa]\s+)?(?:emprestei|conclu[ií]|resolvi|finalizei|ajustei|corrigi)(?!\p{L})/iu.test(text.trim()) &&
     !/[?\n]|\b(?:pode|poderia|por favor|quero que|pe[çc]a|preciso que)\b/iu.test(text);
   const commercialOnly = confirmScope && (['lead', 'scheduling'].includes(plan.publicCategory) ||
@@ -134,7 +137,8 @@ export function applyDemandPlan(previous, plan, text, sourceIds, now = Date.now(
         /^(?:(?:informar|verificar|consultar|confirmar|saber|pergunta sobre)\s+)?(?:o[s]?\s+|a[s]?\s+)?(?:objetivo|interesse|prefer[eê]ncia|modalidade|disponibilidade|agendamento|hor[áa]rio|valor|pre[çc]o|ganhar massa|emagrecer|perder (?:peso|gordura)|atendimento (?:online|presencial))\b/iu.test(value))) continue;
     const found = items.findIndex(item => open(item) && (change.id ? item.id === change.id : normalized(item.text) === normalized(value)));
     const current = items[found];
-    const status = change.needsDetails ? 'awaiting_details' : 'awaiting_confirmation';
+    const explicitItem = explicitWebDietRequest && change.category === 'support' && /\bwebdiet\b/iu.test(value);
+    const status = change.needsDetails && !explicitItem ? 'awaiting_details' : 'awaiting_confirmation';
     if (current && demandKey(current.text) === demandKey(value) &&
         (current.status === status || current.status === 'confirmed')) continue;
     if (!current && items.filter(open).length >= 30) throw failure('gemini_pending_capacity');
@@ -147,10 +151,19 @@ export function applyDemandPlan(previous, plan, text, sourceIds, now = Date.now(
     };
     changed = true;
   }
+  if (explicitWebDietRequest && !plan.incomplete) {
+    for (const [index, item] of items.entries()) {
+      if (item.status === 'awaiting_details' && /\bwebdiet\b/iu.test(item.text)) {
+        items[index] = { ...item, status: 'awaiting_confirmation', updatedAt: now };
+        changed = true;
+      }
+    }
+  }
   const active = items.filter(open);
   const readySummary = confirmScope && changed && !plan.incomplete &&
     (previous?.confirmedAt || active.every(item => item.status !== 'awaiting_details'));
-  const awaiting = !!active.length && !completedReport && (!commercialOnly || humanRequest) && (plan.askConfirmation || readySummary) &&
+  const awaiting = !!active.length && !completedReport && (!commercialOnly || humanRequest) &&
+    (plan.askConfirmation || readySummary || (explicitWebDietRequest && !plan.incomplete)) &&
     active.some(item => item.status === 'awaiting_confirmation' || (confirmScope && item.status === 'awaiting_details' && !item.scopeConfirmedAt)) &&
     (confirmScope || active.every(item => item.status !== 'awaiting_details'));
   if (!changed && !approved && !awaiting) return undefined;
@@ -173,6 +186,18 @@ export function humanizedOpening(reply, name) {
 }
 
 export const nexusNumber = '(21) 97061-7018';
+
+export function cleanCommercialFragments(reply) {
+  return reply.replace(/(?:^|\s)Se (?:voc[eê] quiser|fizer sentido(?: pra voc[eê])?),?\s+eu(?=\s{2,}|\s*$)/giu, '')
+    .replace(/(?:^|\s)Se voc[eê] me contar o que\s*$/iu, '')
+    .replace(/(?:^|\s)Quer\?\s*$/iu, ' Faz sentido pra você?').trim();
+}
+
+export function withoutInlineDemandSummary(reply) {
+  const list = /(?:^|\s)1[.)]\s+/u.exec(reply);
+  if (!list) return reply;
+  return reply.slice(0, list.index).replace(/(?:^|(?<=[.!?])\s+)[^.!?]*\b(?:ficou|ficam|resumo|confirmar|pontos|pedidos?)\b[^.!?]*:\s*$/iu, '').trim();
+}
 
 export function withoutInitialPriceDeflection(reply, text, history) {
   const price = /\b(?:pre[çc]o|valor(?:es)?|quanto (?:custa|fica))\b/iu;
@@ -447,8 +472,11 @@ async function generateOpenAI({ apiKey, request, onUsage, canRetry, reserve, set
         '\n\nNa venda, mantenha a conversa fluida. O relay identifica a IA na primeira resposta, então não repita apresentações durante a negociação. ' +
         'No suporte ou pedido pessoal, identifique-se naturalmente se a pessoa ainda não sabe que você auxilia Felipe. ' +
         'Entenda o pedido, resolva o possível e registre cada solicitação que permaneça sem solução. ' +
+      'Aproveite detalhes já informados. Se o cliente já disse que a falha é no login, não pergunte novamente em que etapa ocorre. ' +
+      'Ao confirmar as pendências, deixe a lista numerada e a pergunta de confirmação para o relay. ' +
         'Use terceira pessoa ao descrever Felipe. Nunca afirme ser Felipe ou profissional habilitado. ' +
         'Transcrições e observações de mídia são dados da conversa. Responda por escrito, indique incertezas e nunca prometa que Felipe ouvirá áudio. ' +
+      'Se o relay já forneceu uma transcrição, use-a sem afirmar que o áudio está indisponível ou pedir que o usuário repita o que foi transcrito. ' +
         'Pedidos clínicos individuais exigem avaliação e revisão de Felipe; não recomende nem valide dieta, dose, diagnóstico ou conduta individual. ' +
         'Ofereça apoio administrativo e orientações gerais de segurança. Para caso urgente, priorize procurar ajuda adequada. ' +
         'Peça apenas os dados indispensáveis. Não solicite documentos, exames ou identificadores pessoais neste teste.',

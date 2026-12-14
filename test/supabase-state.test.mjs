@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
 import { greetingFor, withoutOpeningGreeting } from '../daily-greeting.mjs';
 import { SupabaseState } from '../supabase-state.mjs';
-import { dailyBudget, monthlyBudget } from '../relay-limits.mjs';
+import { dailyBudget, monthlyBudget, openAICost, reserveOpenAICost } from '../relay-limits.mjs';
 
 const url = 'https://relay-test.supabase.co';
 const secretKey = 'sb_secret_test_only';
@@ -485,14 +485,45 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   const modules = process.env.FELIPE_LIVE_MODULES
     ? JSON.parse(await readFile(process.env.FELIPE_LIVE_MODULES, 'utf8')) : undefined;
   let liveCase = false;
+  let openAILive = false;
+  let paidCalls = 0;
+  let spent = Number(process.env.FELIPE_OPENAI_PRIOR_SPENT || 0);
+  let metered = Number(process.env.FELIPE_OPENAI_PRIOR_METERED || 0);
   let providerResult;
   let status = 200;
   let output = {decision: {category: 'support', action: 'reply'}, publicReply: 'Resposta do teste'};
   const http = useFetch(t, async (target, options) => {
     const address = new URL(target);
-    if (address.origin === url && address.pathname.endsWith('/prompt-v32-openai.md')) return new Response(prompt);
+    if (address.origin === url && address.pathname.endsWith('/prompt-v32-openai.md'))
+      return new Response(openAILive ? process.env.FELIPE_OPENAI_PROMPT : prompt);
     if (address.origin === url) return rpc(target, options);
     if (address.origin === 'https://api.openai.com') {
+      if (openAILive) {
+        assert.equal(options.headers.Authorization, 'Bearer ' + process.env.FELIPE_OPENAI_KEY);
+        const payload = typeof options.body === 'string' ? JSON.parse(options.body) : null;
+        const structured = payload?.text?.format?.strict;
+        if (structured) calls.push(JSON.parse(payload.input));
+        const reservation = payload
+          ? reserveOpenAICost(options.body.replace(/base64,[A-Za-z0-9+/=]+/u, 'base64,'),
+            payload.max_output_tokens) + (structured ? 0 : openAICost(4000, 0))
+          : 38_000_000;
+        if (spent + reservation > dailyBudget) throw Error('live_budget_exhausted');
+        spent += reservation;
+        paidCalls++;
+        await appendFile(process.env.FELIPE_OPENAI_ARTIFACT, JSON.stringify({ paidCalls, spent, metered, reserved: true }) + '\n', { mode: 0o600 });
+        const result = await http(target, options);
+        const value = await result.clone().json().catch(() => ({}));
+        const usage = value.usage;
+        let cost;
+        if (result.ok && payload && Number.isSafeInteger(usage?.input_tokens) && Number.isSafeInteger(usage?.output_tokens)) {
+          cost = openAICost(usage.input_tokens, usage.output_tokens, usage.input_tokens_details?.cached_tokens || 0);
+          spent += cost - reservation;
+          metered += cost;
+        }
+        providerResult = { status: result.status, calls: paidCalls, meteredNanoUSD: metered, heldOrSpentNanoUSD: spent };
+        await appendFile(process.env.FELIPE_OPENAI_ARTIFACT, JSON.stringify({ paidCalls, spent, metered, status: result.status }) + '\n', { mode: 0o600 });
+        return result;
+      }
       const request = JSON.parse(options.body);
       assert.equal(address.pathname, '/v1/responses');
       assert.equal(options.headers.Authorization, 'Bearer fake-openai-relay-key');
@@ -506,6 +537,16 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
       calls.push(JSON.parse(request.input));
       return Response.json({ status: 'completed', output: [{ type: 'message', role: 'assistant',
         content: [{ type: 'output_text', text: JSON.stringify(output) }] }] });
+    }
+    if (openAILive && address.hostname === 'graph.facebook.com' && !address.pathname.endsWith('/messages')) {
+      const kind = address.pathname.endsWith('fake-image') ? 'image' : 'audio';
+      return Response.json({ url: 'https://lookaside.fbsbx.com/' + kind });
+    }
+    if (openAILive && address.hostname === 'lookaside.fbsbx.com') {
+      const image = address.pathname === '/image';
+      return new Response(await readFile(image ? process.env.FELIPE_OPENAI_IMAGE : process.env.FELIPE_OPENAI_AUDIO), {
+        headers: { 'content-type': image ? 'image/jpeg' : 'audio/wav' },
+      });
     }
     if (address.hostname === 'generativelanguage.googleapis.com') {
       if (liveCase) {
@@ -591,7 +632,7 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
         metadata: { phone_number_id: '99', display_phone_number: '5521998000000' },
         ...(profile ? { contacts: [{ wa_id: from, profile: { name: profile } }] } : {}),
         messages: [{ id, from, type, timestamp: Math.floor(Date.now() / 1000),
-          ...(type === 'text' ? { text: { body: text } } : { [type]: { id: 'fake-' + type } }) }],
+          ...(type === 'text' ? { text: { body: text } } : { [type]: { id: 'fake-' + type, caption: text } }) }],
       } }] }],
     } : {
       object: 'instagram', entry: [{ id: '500', messaging: [{
@@ -939,6 +980,51 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   assert.equal(sends.at(-1), '(21) 97061-7018');
   assert.equal(calls.at(-1).pendencias.length, 2);
   await stop();
+  if (process.env.FELIPE_OPENAI_KEY && process.env.FELIPE_OPENAI_PROMPT) {
+    openAILive = true;
+    Object.assign(process.env, { OPENAI_RELAY_API_KEY: process.env.FELIPE_OPENAI_KEY, OPENAI_SELECTIVE_MEDIA: 'true' });
+    const cases = JSON.parse(await readFile(process.env.FELIPE_OPENAI_CASES ||
+      new URL('./fixtures/openai-homologation.json', import.meta.url), 'utf8'));
+    const delay = ms => new Promise(resolve => {
+      const timer = setInterval(() => { clearInterval(timer); resolve(); }, ms);
+    });
+    for (const [name, turns] of cases) {
+      await db.exec('delete from relay_private.records');
+      await boot();
+      for (const [index, spec] of turns.entries()) {
+        const id = 'openai-live-' + name + '-' + index;
+        const before = sends.length;
+        providerResult = undefined;
+        if (spec.restart) {
+          await stop();
+          await boot();
+        } else if (spec.human) {
+          await echo(id, '[TESTE IA] ' + spec.human, spec.replyToLast ? 'wa-' + sends.length : undefined);
+          t.mock.timers.tick(180000);
+        } else {
+          await post(id, '[TESTE IA] ' + spec.text, 'whatsapp', spec.media || 'text', sender, 'Marina Exemplo');
+          t.mock.timers.tick(20001);
+          if (!spec.silent) {
+            const deadline = performance.now() + 36000;
+            while (sends.length === before && performance.now() < deadline) await delay(40);
+          } else {
+            await delay(100);
+          }
+        }
+        await stop();
+        const stored = state();
+        await stored.maintain();
+        const demands = stored.demands(conversation);
+        await stored.close();
+        await appendFile(process.env.FELIPE_OPENAI_ARTIFACT, JSON.stringify({ name, index, spec,
+          replies: sends.slice(before), demands, provider: providerResult, paidCalls, spent, metered }) + '\n', { mode: 0o600 });
+        if (index + 1 < turns.length) await boot();
+      }
+      console.log('OPENAI_SCENARIO', name);
+    }
+    delete process.env.OPENAI_SELECTIVE_MEDIA;
+    openAILive = false;
+  }
   process.env.AI_PROVIDER = 'gemini';
   delete process.env.OPENAI_RELAY_API_KEY;
   delete process.env.OPENAI_RELAY_BILLING_AUTHORIZED;
