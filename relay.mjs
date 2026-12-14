@@ -11,7 +11,7 @@ import { aiDisclosure, openAIModel, geminiAllowsNexusContact, geminiFixture, gem
   withoutGeminiOperationalClaims, withoutGeminiSummaryQuestion } from './gemini.mjs';
 import { SupabaseState } from './supabase-state.mjs';
 import { RelayState, acquireWriter, atomicWrite } from './relay-state.mjs';
-import { interpretMedia } from './media.mjs';
+import { interpretMedia, interpretSelectiveMedia, relevantMediaContext } from './media.mjs';
 import { isPublicText, supportFields, typebotControls } from './controls.mjs';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -111,6 +111,7 @@ const aiProvider = env.AI_PROVIDER || 'openai';
 if (!['openai', 'gemini', 'openai-direct'].includes(aiProvider)) throw new Error('invalid_ai_provider');
 const useGemini = aiProvider === 'gemini';
 const useOpenAIDirect = aiProvider === 'openai-direct';
+const selectiveMedia = useOpenAIDirect && env.OPENAI_SELECTIVE_MEDIA === 'true';
 const useDirectAI = useGemini || useOpenAIDirect;
 const directProvider = useOpenAIDirect ? 'openai' : 'gemini';
 const directModel = useOpenAIDirect ? openAIModel : useGemini ? selectGeminiModel(env.GEMINI_MODEL || undefined) : undefined;
@@ -679,11 +680,12 @@ async function processConversation(key, items, active) {
 
   try {
     const { blocks, failedMedia, hasAudio } = useDirectAI
-      ? { blocks: items.map(geminiFixture).filter(Boolean), failedMedia: false, hasAudio: false }
+      ? { blocks: items.map(fixtureText).filter(Boolean), failedMedia: false, hasAudio: false }
       : await collectBatch(items, context, () => !blocked());
     const media = geminiV22 ? items.map(geminiMediaNote).filter(Boolean) : [];
     if (blocked()) return finish(blocked());
-    const allText = blocks.join('\n');
+    const written = blocks.join('\n');
+    let allText = written;
     if (!allText && !media.length) return finish('empty_input');
     if (stale()) {
       pending.get(key).items.unshift(...items);
@@ -692,6 +694,37 @@ async function processConversation(key, items, active) {
     }
     const history = relayState.history(sessionKey);
     showAIDisclosure = useOpenAIDirect && !history.some(turn => turn.reply?.includes(aiDisclosure));
+    if (selectiveMedia && relevantMediaContext(written) && !isIrrelevantSolicitation(written)) {
+      for (const item of items) {
+        for (const [index, attachment] of (item.data.media || []).entries()) {
+          if (!['audio', 'image'].includes(attachment.type) || (!attachment.id && !attachment.url)) continue;
+          const instagram = item.channel === 'instagram';
+          try {
+            const interpreted = await interpretSelectiveMedia(attachment, {
+              graph: instagram ? IG_GRAPH : WA_GRAPH, token: instagram ? IG_TOKEN : META_ACCESS_TOKEN,
+              apiKey: env.OPENAI_RELAY_API_KEY,
+              reserve: (amount, seconds) => relayState.reserveGeneration(key, amount, {
+                type: attachment.type, seconds, id: attachment.id || eventId(item) + ':' + index,
+              }),
+              settle: (reservation, actual) => relayState.settleGeneration(reservation, actual),
+              canProcess: () => !blocked() && !stale(),
+            });
+            if (attachment.type === 'audio' && isIrrelevantSolicitation(interpreted)) continue;
+            allText += '\n[' + (attachment.type === 'audio' ? 'Transcrição de áudio' : 'Observações da imagem') + '] ' + interpreted;
+            const note = media.indexOf(geminiMediaNote(item));
+            if (note !== -1) media.splice(note, 1);
+          } catch {
+            log('selective_media_not_processed', { ...context, type: attachment.type });
+          }
+        }
+      }
+      if (blocked()) return finish(blocked());
+      if (stale()) {
+        pending.get(key).items.unshift(...items);
+        active.requeued = true;
+        return finish('merged_with_newer_batch');
+      }
+    }
     if (geminiV31Opening && !relayState.hasGreeted(key) && !history.some(turn => turn.reply || turn.humanReply)) {
       const profile = items.findLast(item => item.data.contact_name)?.data.contact_name || '';
       const name = /^[\p{L}\p{M}][\p{L}\p{M}'’-]{0,39}(?=\s|$)/u.exec(profile.trim())?.[0];
@@ -699,7 +732,7 @@ async function processConversation(key, items, active) {
     }
     // Keep a bounded transcript of original text. Media descriptions and voice
     // transcripts are available to the live Typebot session only.
-    const historyText = useDirectAI ? [allText, ...media].filter(Boolean).join('\n') :
+    const historyText = useDirectAI ? [written, ...media].filter(Boolean).join('\n') :
       items.map(item => normalizeText(item.data.text?.body)).filter(Boolean).join('\n');
     stage = 'storage';
     await relayState.consume(items.map(eventId), sessionKey, historyText, context.correlation);
@@ -715,7 +748,7 @@ async function processConversation(key, items, active) {
       const failure = await sendPublic([greeting]);
       return finish(failure || 'reply_sent', { detail: 'first_contact_greeting', sent });
     }
-    if (useOpenAIDirect && !allText && media.length) {
+    if (useOpenAIDirect && media.length && (!allText || (allText === written && relevantMediaContext(written)))) {
       stage = 'send';
       const audioOnly = items.every(item => item.data.media?.every(attachment => attachment.type === 'audio'));
       const message = audioOnly
@@ -877,6 +910,9 @@ async function processConversation(key, items, active) {
     const required = useDirectAI || channel === 'instagram' || env.TYPEBOT_REQUIRE_CONTROL === 'true';
     const parsed = typebotControls(bubbles, required);
     const { control } = parsed;
+    if (useOpenAIDirect && ['support', 'personal'].includes(control?.category)) {
+      showAIDisclosure = !history.some(turn => turn.reply?.includes(aiDisclosure));
+    }
     const reason = (geminiV32 && control?.action === 'reply' && parsed.reason === 'typebot_silence_recovered'
       ? undefined : parsed.reason) || (control?.action === 'pause' ? 'typebot_pause_recovered' : undefined);
     let messages = parsed.messages;
@@ -1035,6 +1071,11 @@ function eventId(event) {
   return idempotencyKey(JSON.stringify([event.channel, String(event.account.phone_number_id), event.data.message_id]));
 }
 
+function fixtureText(event) {
+  return selectiveMedia && event.data.media?.length && typeof event.data.text?.body === 'string'
+    ? geminiFixture({ data: { type: 'text', text: event.data.text } }) : geminiFixture(event);
+}
+
 async function enqueueIncoming(event, restoredDue) {
   const { data, account } = event;
   const channel = event.channel || 'whatsapp';
@@ -1056,14 +1097,15 @@ async function enqueueIncoming(event, restoredDue) {
   if (!pauseStorageHealthy) return skip('pause_storage_unavailable');
   if (isPaused(key)) return skip('paused');
   if (!normalizeText(data.text?.body) && !data.media?.length) return skip('empty_input');
-  const fixture = geminiFixture(event);
+  const fixture = fixtureText(event);
   if (useDirectAI && isIrrelevantSolicitation(fixture)) return skip('irrelevant_solicitation');
   const mediaNote = geminiV22 && geminiMediaNote(event);
   if (useDirectAI && !fixture && !mediaNote) return skip(directProvider + '_fixture_required');
   if (mediaNote) {
     // Store only the type. Captions and provider attachment locators are not used in Gemini mode.
-    data.text = undefined;
-    data.media = data.media.map(({ type }) => ({ type }));
+    data.text = fixture ? { body: '[TESTE IA] ' + fixture } : undefined;
+    data.media = data.media.map(attachment =>
+      selectiveMedia && ['audio', 'image'].includes(attachment.type) ? attachment : { type: attachment.type });
   }
   if (!useDirectAI && fixture) return skip('gemini_provider_inactive');
   const due = restoredDue ?? Date.now() + DEBOUNCE_MS;

@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { isIrrelevantSolicitation } from '../relay-limits.mjs';
+import { relevantMediaContext } from '../media.mjs';
+
+test('mídia requer intenção escrita relevante e exclui propaganda e memes', () => {
+  assert.equal(relevantMediaContext('Veja a foto do almoço fictício.'), true);
+  assert.equal(relevantMediaContext('Enviei um áudio sobre meu treino.'), true);
+  assert.equal(relevantMediaContext('Olha essa imagem.'), false);
+  assert.equal(relevantMediaContext('Olha a foto do meme sobre treino.'), false);
+});
 import { applyDemandPlan, geminiAllowsNexusContact, geminiMediaNote, geminiReply, geminiSocialSilence, humanDemandProgress, loadGeminiPrompt,
   confirmDeliveredDemandSummary, hasUnambiguousSummaryContext, pendingFromReply, withVerifiedCommercialLocations, withoutEarlyCommercialOffer,
   humanizedOpening, withoutInitialPriceDeflection, withoutGeminiIntroduction, withoutGeminiOperationalClaims, withoutGeminiSummaryQuestion } from '../gemini.mjs';

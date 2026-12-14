@@ -237,22 +237,34 @@ export class SupabaseState {
     return createHmac('sha256', this.encryptionKey).update('contact:').update(conversation).digest('hex');
   }
 
-  reserveGeneration(conversation, amount) {
+  reserveGeneration(conversation, amount, media) {
     if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error('invalid_generation_reservation');
+    if (media && (!media.id || !['audio', 'image'].includes(media.type) ||
+        (media.type === 'audio' && (!Number.isSafeInteger(media.seconds) || media.seconds < 1 || media.seconds > 120)))) {
+      throw new Error('invalid_media_reservation');
+    }
     const now = Date.now();
     const { day } = greetingFor(now);
     const dateKey = 'quota:openai:day:' + day;
     const monthKey = 'quota:openai:month:' + day.slice(0, 7);
     const contactKey = 'quota:openai:contact:' + day + ':' + this.contactRef(conversation);
+    const mediaKey = media && contactKey + ':' + media.type;
+    const mediaRef = media && 'quota:openai:media:' + this.contactRef(conversation + ':' + media.id);
     return this.change(state => {
       const dayTotal = state.sessions.get(dateKey) || 0;
       const monthTotal = state.sessions.get(monthKey) || 0;
       const contactTotal = state.sessions.get(contactKey) || 0;
-      if (contactTotal >= dailyGenerations) return { blocked: 'contact_daily' };
+      const usage = media && (state.sessions.get(mediaKey) || { count: 0, seconds: 0 });
+      if (media && state.sessions.has(mediaRef)) return { blocked: 'media_duplicate' };
+      if (media && (usage.count >= 5 || usage.seconds + (media.seconds || 0) > 300)) return { blocked: 'media_daily' };
+      const generation = media?.type !== 'audio';
+      if (generation && contactTotal >= dailyGenerations) return { blocked: 'contact_daily' };
       if (dayTotal + amount > dailyBudget) return { blocked: 'budget_daily' };
       if (monthTotal + amount > monthlyBudget) return { blocked: 'budget_monthly' };
       for (const [key, value, days] of [[dateKey, dayTotal + amount, 2], [monthKey, monthTotal + amount, 35],
-        [contactKey, contactTotal + 1, 2]]) {
+        ...(generation ? [[contactKey, contactTotal + 1, 2]] : []),
+        ...(media ? [[mediaKey, { count: usage.count + 1, seconds: usage.seconds + (media.seconds || 0) }, 2],
+          [mediaRef, true, 7]] : [])]) {
         state.sessions.set(key, value);
         state.sessionExpiry.set(key, now + days * DAY);
       }

@@ -97,6 +97,28 @@ test('cotas OpenAI são atômicas e sobrevivem a reinício, virada do dia e do m
   await resumed.close();
 });
 
+test('mídia usa orçamento compartilhado, limite por canal e deduplicação persistente', async t => {
+  const { rpc } = await database(t);
+  useFetch(t, rpc);
+  const key = 'whatsapp:99:fixture';
+  let relay = state();
+  await relay.maintain();
+  for (const [id, seconds] of [['a',120], ['b',120], ['c',60]]) {
+    assert.equal((await relay.reserveGeneration(key, 1000, { type: 'audio', id, seconds })).blocked, undefined);
+  }
+  await relay.close();
+  relay = state();
+  await relay.maintain();
+  assert.equal((await relay.reserveGeneration(key, 1000, { type: 'audio', id: 'a', seconds: 120 })).blocked, 'media_duplicate');
+  assert.equal((await relay.reserveGeneration(key, 1000, { type: 'audio', id: 'd', seconds: 1 })).blocked, 'media_daily');
+  for (let i = 0; i < 5; i++) assert.equal((await relay.reserveGeneration(key, 1000, { type: 'image', id: String(i) })).blocked, undefined);
+  assert.equal((await relay.reserveGeneration(key, 1000, { type: 'image', id: 'six' })).blocked, 'media_daily');
+  assert.equal((await relay.reserveGeneration('instagram:55:fixture', 1000, { type: 'audio', id: 'a', seconds: 120 })).blocked, undefined);
+  assert.equal((await relay.reserveGeneration(key, dailyBudget - 9000)).blocked, undefined);
+  assert.equal((await relay.reserveGeneration('instagram:55:fixture', 1, { type: 'image', id: 'budget' })).blocked, 'budget_daily');
+  await relay.close();
+});
+
 test('pendências V2.2 atravessam reinício além da retenção do histórico e por canal', async t => {
   const { db, rpc } = await database(t);
   useFetch(t, rpc);
