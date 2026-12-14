@@ -901,10 +901,21 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
     } else assert.match(sends.at(-1), /Não consigo analisar essa mídia/);
   }
   assert.equal(calls.length, beforeMediaCalls);
-  await post('openai-nexus-number', '[TESTE IA] Qual é o número da Clínica Nexus?');
+  output = { decision: { category: 'lead', action: 'reply' },
+    publicReply: 'A recepção informa os preços. Qual é seu objetivo com o acompanhamento?',
+    demandPlan: { confirmed: false, askConfirmation: true, changes: [
+      { id: 'NOVO', category: 'lead', text: 'Informar preço da consulta', needsDetails: false },
+    ] } };
+  await post('openai-replay-price', '[TESTE IA] Quanto custa a consulta?');
   t.mock.timers.tick(20001);
   await eventually(() => sends.length === beforeOpenAI + 7);
+  assert.match(sends.at(-1), /Qual é seu objetivo/iu);
+  assert.doesNotMatch(sends.at(-1), /recepção|preço|confirmar os pedidos|97061/iu);
+  await post('openai-nexus-number', '[TESTE IA] Qual é o número da Clínica Nexus?');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === beforeOpenAI + 8);
   assert.equal(sends.at(-1), '(21) 97061-7018');
+  assert.equal(calls.at(-1).pendencias.length, 2);
   await stop();
   process.env.AI_PROVIDER = 'gemini';
   delete process.env.OPENAI_RELAY_API_KEY;
