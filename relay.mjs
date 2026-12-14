@@ -11,7 +11,7 @@ import { aiDisclosure, openAIModel, cleanCommercialFragments, withoutInlineDeman
   withoutGeminiOperationalClaims, withoutGeminiSummaryQuestion } from './gemini.mjs';
 import { SupabaseState } from './supabase-state.mjs';
 import { RelayState, acquireWriter, atomicWrite } from './relay-state.mjs';
-import { interpretMedia, interpretSelectiveMedia, relevantMediaContext } from './media.mjs';
+import { interpretMedia, interpretSelectiveMedia, resolveMediaContext } from './media.mjs';
 import { isPublicText, supportFields, typebotControls } from './controls.mjs';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -695,7 +695,10 @@ async function processConversation(key, items, active) {
     }
     const history = relayState.history(sessionKey);
     showAIDisclosure = useOpenAIDirect && !history.some(turn => turn.reply?.includes(aiDisclosure));
-    if (selectiveMedia && relevantMediaContext(written) && !isIrrelevantSolicitation(written)) {
+    const candidateMediaContext = selectiveMedia && media.length ? resolveMediaContext(written, history, Date.now(),
+      items.flatMap(item => (item.data.media || []).map(attachment => attachment.type))) : '';
+    const mediaContext = candidateMediaContext && !isIrrelevantSolicitation(candidateMediaContext) ? candidateMediaContext : '';
+    if (mediaContext) {
       for (const item of items) {
         for (const [index, attachment] of (item.data.media || []).entries()) {
           if (!['audio', 'image'].includes(attachment.type) || (!attachment.id && !attachment.url)) continue;
@@ -739,6 +742,7 @@ async function processConversation(key, items, active) {
     stage = 'storage';
     await relayState.consume(items.map(eventId), sessionKey, historyText, context.correlation);
     if (blocked()) return finish(blocked());
+    if (selectiveMedia && media.length && !allText.trim() && !mediaContext) return finish('irrelevant_media');
     socialTurn = !media.length && (geminiSocialSilence(allText) ||
       /^(?:obrigad[oa]|valeu|oi|ol[aá]|bom dia|boa tarde|boa noite)[.!\s]*$/iu.test(allText.trim()));
     if (geminiV22 && !geminiV23 && !media.length && geminiSocialSilence(allText)) return finish('social_silence');
@@ -750,7 +754,7 @@ async function processConversation(key, items, active) {
       const failure = await sendPublic([greeting]);
       return finish(failure || 'reply_sent', { detail: 'first_contact_greeting', sent });
     }
-    if (useOpenAIDirect && media.length && (!allText || (allText === written && relevantMediaContext(written)))) {
+    if (useOpenAIDirect && media.length && (!allText || (allText === written && mediaContext))) {
       stage = 'send';
       const audioOnly = items.every(item => item.data.media?.every(attachment => attachment.type === 'audio'));
       const message = audioOnly
@@ -777,6 +781,10 @@ async function processConversation(key, items, active) {
       stage = 'send';
       const failure = await sendPublic(['Tudo certo por aqui.']);
       return finish(failure || 'reply_sent', { detail: 'summary_acknowledgment', sent });
+    }
+    if (useOpenAIDirect && !media.length && history.length &&
+        /^(?:obrigad[oa](?:,?\s+(?:viu|mesmo))?|valeu|entendi|t[aá] certo)[.!\s]*$/iu.test(written.trim())) {
+      return finish('social_closing');
     }
     if (geminiV32 && !media.length && hasUnambiguousSummaryContext(history)) {
       demandUpdate = confirmDeliveredDemandSummary(demands, allText);

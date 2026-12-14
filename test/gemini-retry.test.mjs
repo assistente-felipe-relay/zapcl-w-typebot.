@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { isIrrelevantSolicitation } from '../relay-limits.mjs';
-import { relevantMediaContext } from '../media.mjs';
+import { relevantMediaContext, resolveMediaContext } from '../media.mjs';
 import { cleanCommercialFragments, withoutInlineDemandSummary } from '../gemini.mjs';
 
 test('preserva frase comercial utilizável e remove lista duplicada da resposta do modelo', () => {
@@ -23,6 +23,16 @@ test('mídia requer intenção escrita relevante e exclui propaganda e memes', (
   assert.equal(relevantMediaContext('Enviei um áudio sobre meu treino.'), true);
   assert.equal(relevantMediaContext('Olha essa imagem.'), false);
   assert.equal(relevantMediaContext('Olha a foto do meme sobre treino.'), false);
+});
+
+test('imagem sem legenda usa apenas contexto recente e compatível', () => {
+  const now = 360_000;
+  const history = [{ at: now - 5000, text: 'O WebDiet trava no login.', reply: 'Pode mandar um print do erro?' }];
+  assert.match(resolveMediaContext('', history, now, ['image']), /WebDiet/);
+  assert.equal(resolveMediaContext('', history, now, ['audio']), '');
+  assert.equal(resolveMediaContext('', history, now + 300_001, ['image']), '');
+  assert.equal(resolveMediaContext('Veja esse meme.', history, now, ['image']), '');
+  assert.equal(resolveMediaContext('', [{ ...history[0], humanReply: 'Obrigado' }], now, ['image']), '');
 });
 import { applyDemandPlan, geminiAllowsNexusContact, geminiMediaNote, geminiReply, geminiSocialSilence, humanDemandProgress, loadGeminiPrompt,
   confirmDeliveredDemandSummary, hasUnambiguousSummaryContext, pendingFromReply, withVerifiedCommercialLocations, withoutEarlyCommercialOffer,

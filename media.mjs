@@ -169,6 +169,20 @@ export function relevantMediaContext(text) {
     !/\b(?:meme|propaganda|publicidade|spam|n[ãa]o (?:abra|analise|transcreva|precisa ouvir))\b/iu.test(text);
 }
 
+export function resolveMediaContext(written, history, now = Date.now(), kinds = []) {
+  if (written.trim()) return relevantMediaContext(written) ? written : '';
+  const last = history.at(-1);
+  if (!last || last.humanReply || now - last.at > 5 * 60_000) return '';
+  const answer = last.reply || '';
+  const compatible = context => !kinds.length || kinds.some(kind =>
+    kind === 'audio' ? /[áa]udio|grava[çc][ãa]o/iu.test(context) :
+      kind === 'image' && /\bfoto\b|\bimagem\b|\bprint\b/iu.test(context));
+  const invited = /\b(?:manda|mande|envi[ae]|pode mandar|pode enviar)\b[^.!?\n]{0,45}(?<!\p{L})(?:foto|imagem|print|[áa]udio)(?!\p{L})/iu.test(answer);
+  if (relevantMediaContext(last.text || '') && compatible(last.text)) return last.text;
+  const context = (last.text || '') + '\n' + answer;
+  return invited && relevantMediaContext(context) && compatible(context) ? context : '';
+}
+
 export async function interpretSelectiveMedia(media, { graph, token, apiKey, reserve, settle, canProcess }) {
   if (!['audio', 'image'].includes(media.type)) throw new Error('unsupported_media');
   await acquireMediaSlot();

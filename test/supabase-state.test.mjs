@@ -979,7 +979,23 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   await eventually(() => sends.length === beforeOpenAI + 8);
   assert.equal(sends.at(-1), '(21) 97061-7018');
   assert.equal(calls.at(-1).pendencias.length, 2);
+  const beforeThanks = calls.length;
+  await post('openai-social-closing', '[TESTE IA] Obrigada, viu!');
+  t.mock.timers.tick(20001);
+  await eventually(async () => (await db.query("select count(*)::int as n from relay_private.records where kind='pending'")).rows[0].n === 0);
+  assert.equal(calls.length, beforeThanks);
+  assert.equal(sends.at(-1), '(21) 97061-7018');
   await stop();
+  process.env.OPENAI_SELECTIVE_MEDIA = 'true';
+  await boot();
+  const beforeRandomImage = calls.length;
+  await post('openai-unrelated-image', '', 'whatsapp', 'image');
+  t.mock.timers.tick(20001);
+  await eventually(async () => (await db.query("select count(*)::int as n from relay_private.records where kind='pending'")).rows[0].n === 0);
+  assert.equal(calls.length, beforeRandomImage);
+  assert.equal(sends.at(-1), '(21) 97061-7018');
+  await stop();
+  delete process.env.OPENAI_SELECTIVE_MEDIA;
   if (process.env.FELIPE_OPENAI_KEY && process.env.FELIPE_OPENAI_PROMPT) {
     openAILive = true;
     Object.assign(process.env, { OPENAI_RELAY_API_KEY: process.env.FELIPE_OPENAI_KEY, OPENAI_SELECTIVE_MEDIA: 'true' });
