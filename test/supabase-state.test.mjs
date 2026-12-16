@@ -1003,7 +1003,7 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
     publicReply: 'Oi! Me conta, você tá buscando emagrecer, ganhar massa ou tem outro objetivo?',
     demandPlan: { confirmed: false, askConfirmation: false, changes: [] } };
   const beforeDailyReturn = sends.length;
-  await post('openai-next-day-return', '[TESTE IA] Quero saber como funciona a consulta.');
+  await post('openai-next-day-return', '[TESTE IA] Quero saber como funciona a consulta.', 'whatsapp', 'text', sender, 'Mari Exemplo');
   t.mock.timers.tick(20001);
   await eventually(() => sends.length === beforeDailyReturn + 1);
   assert.equal(sends.at(-1), greetingFor(Date.now()).phrase +

@@ -708,9 +708,9 @@ async function processConversation(key, items, active) {
     const history = relayState.history(sessionKey);
     showAIDisclosure = useOpenAIDirect && !relayState.hasDisclosedAutomation(key) &&
       !history.some(turn => turn.reply?.includes(aiDisclosure) || turn.reply?.includes(automatedDisclosure));
-    const profile = items.findLast(item => item.data.contact_name)?.data.contact_name ||
-      (channel === 'whatsapp' && useOpenAIDirect && !ALLOW_ALL && equalPhone(TEST_PHONE, to)
-        ? env.WHATSAPP_TEST_FIRST_NAME : '') || '';
+    const testName = channel === 'whatsapp' && useOpenAIDirect && !ALLOW_ALL && equalPhone(TEST_PHONE, to)
+      ? env.WHATSAPP_TEST_FIRST_NAME : '';
+    const profile = testName?.trim() || items.findLast(item => item.data.contact_name)?.data.contact_name || '';
     profileName = /^[\p{L}\p{M}][\p{L}\p{M}'’-]{0,39}(?=\s|$)/u.exec(profile.trim())?.[0];
     const candidateMediaContext = selectiveMedia && media.length ? resolveMediaContext(written, history, Date.now(),
       items.flatMap(item => (item.data.media || []).map(attachment => attachment.type))) : '';
