@@ -4,7 +4,7 @@
 
 import { greetingFor, withoutOpeningGreeting } from './daily-greeting.mjs';
 import { isIrrelevantSolicitation } from './relay-limits.mjs';
-import { aiDisclosure, openAIModel, cleanCommercialFragments, withoutInlineDemandSummary, geminiAllowsNexusContact, geminiFixture, geminiMediaNote, geminiReply, geminiSocialSilence, loadGeminiPrompt,
+import { aiDisclosure, automatedDisclosure, openAIModel, cleanCommercialFragments, withoutInlineDemandSummary, geminiAllowsNexusContact, geminiFixture, geminiMediaNote, geminiReply, geminiSocialSilence, loadGeminiPrompt,
   applyDemandPlan, confirmDeliveredDemandSummary, hasUnambiguousSummaryContext, humanDemandProgress, pendingFromReply, selectGeminiModel,
   withVerifiedCommercialLocations, withoutEarlyCommercialOffer, withoutGeminiIntroduction,
   humanizedOpening, nexusNumber, withoutInitialPriceDeflection,
@@ -606,6 +606,7 @@ async function processConversation(key, items, active) {
   let transcribedAudio = false;
   let socialTurn = false;
   let firstOpening;
+  let profileName;
   let showAIDisclosure = false;
   const stale = () => !!pending.get(key)?.items.length;
   async function noteSuperseded() {
@@ -638,20 +639,28 @@ async function processConversation(key, items, active) {
         return blocked() || 'superseded';
       }
       const body = [...new Set(parts.map(withoutOpeningGreeting).map(part =>
-        firstOpening && reserved ? part.replace(/^(?:oi+|olá|opa)[!,.:]\s*/iu, '')
+        (firstOpening || useOpenAIDirect) && reserved ? part.replace(/^(?:oi+|olá|opa)[!,.:]\s*/iu, '')
           .replace(/^\p{L}/u, letter => letter.toUpperCase()) : part).filter(Boolean))].join('\n\n');
-      const greeting = firstOpening?.name ? phrase + ', ' + firstOpening.name : phrase;
-      if (reserved && firstOpening?.name) localGreeting = greeting;
-      const openingBody = geminiV32 && firstOpening ? humanizedOpening(body, firstOpening.name) : body;
+      const greetingName = firstOpening?.name || (useOpenAIDirect && reserved ? profileName : '');
+      const greeting = greetingName ? phrase + ', ' + greetingName : phrase;
+      if (reserved && greetingName) localGreeting = greeting;
+      const openingBody = geminiV32 && (firstOpening || (useOpenAIDirect && reserved))
+        ? humanizedOpening(body, greetingName, !!firstOpening) : body;
       publicText = reserved || (geminiV32 && firstOpening) ? greeting + '!' + (openingBody ? '\n\n' + openingBody : '') :
         body || 'Como posso ajudar?';
+      if (useOpenAIDirect && reserved) {
+        publicText = greeting + '! Tudo bem?' + (openingBody.replace(/^Tudo bem\?\s*/u, '') ?
+          '\n\n' + openingBody.replace(/^Tudo bem\?\s*/u, '') : '');
+      }
     }
     const limit = channel === 'instagram' ? 1000 : 4096;
-    const disclosure = showAIDisclosure && !publicText.includes(aiDisclosure) &&
-      !(useOpenAIDirect && publicText === nexusNumber) ? '\n\n' + aiDisclosure : '';
-    const maxBody = limit - disclosure.length;
-    const text = (publicText.length <= maxBody ? publicText :
-      publicText.slice(0, maxBody - 1).replace(/[\uD800-\uDBFF]$/u, '') + '…') + disclosure;
+    if (showAIDisclosure && !publicText.includes(aiDisclosure) && publicText !== nexusNumber) {
+      const split = publicText.indexOf('\n\n');
+      publicText = split < 0 ? automatedDisclosure + ' ' + publicText :
+        publicText.slice(0, split) + ' ' + automatedDisclosure + publicText.slice(split);
+    }
+    const text = publicText.length <= limit ? publicText :
+      publicText.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/u, '') + '…';
     if (!text) return 'empty_public_reply';
     if (geminiV23 && relayState.humanActive(key)) {
       if (reservedDay) await relayState.cancelGreeting(key, reservedDay);
@@ -669,7 +678,10 @@ async function processConversation(key, items, active) {
     sent = 1;
     try {
       const historyReply = localGreeting ? text.slice(localGreeting.length + 1).trim() : text;
-      if (!supabaseEnabled || active.owner === relayState.owner) await relayState.recordReply(sessionKey, context.correlation, historyReply);
+      const disclosedContact = useOpenAIDirect && (text.includes(automatedDisclosure) || text.includes(aiDisclosure) ||
+        !showAIDisclosure) ? key : undefined;
+      if (!supabaseEnabled || active.owner === relayState.owner)
+        await relayState.recordReply(sessionKey, context.correlation, historyReply, disclosedContact);
       if (geminiV22 && (demandUpdate || (demands?.awaiting && (!geminiV23 || !socialTurn)))) {
         await relayState.markDemandDelivery(key, (demandUpdate || demands).version,
           !!demandUpdate?.awaiting && (!geminiV32 || publicText.length <= limit), demandUpdate ? result.delivery : undefined);
@@ -694,7 +706,12 @@ async function processConversation(key, items, active) {
       return finish('merged_with_newer_batch');
     }
     const history = relayState.history(sessionKey);
-    showAIDisclosure = useOpenAIDirect && !history.some(turn => turn.reply?.includes(aiDisclosure));
+    showAIDisclosure = useOpenAIDirect && !relayState.hasDisclosedAutomation(key) &&
+      !history.some(turn => turn.reply?.includes(aiDisclosure) || turn.reply?.includes(automatedDisclosure));
+    const profile = items.findLast(item => item.data.contact_name)?.data.contact_name ||
+      (channel === 'whatsapp' && useOpenAIDirect && !ALLOW_ALL && equalPhone(TEST_PHONE, to)
+        ? env.WHATSAPP_TEST_FIRST_NAME : '') || '';
+    profileName = /^[\p{L}\p{M}][\p{L}\p{M}'’-]{0,39}(?=\s|$)/u.exec(profile.trim())?.[0];
     const candidateMediaContext = selectiveMedia && media.length ? resolveMediaContext(written, history, Date.now(),
       items.flatMap(item => (item.data.media || []).map(attachment => attachment.type))) : '';
     const mediaContext = candidateMediaContext && !isIrrelevantSolicitation(candidateMediaContext) ? candidateMediaContext : '';
@@ -731,9 +748,7 @@ async function processConversation(key, items, active) {
       }
     }
     if (geminiV31Opening && !relayState.hasGreeted(key) && !history.some(turn => turn.reply || turn.humanReply)) {
-      const profile = items.findLast(item => item.data.contact_name)?.data.contact_name || '';
-      const name = /^[\p{L}\p{M}][\p{L}\p{M}'’-]{0,39}(?=\s|$)/u.exec(profile.trim())?.[0];
-      firstOpening = { name, greetingOnly: /^(?:oi+|ol[aá]|opa|bom dia|boa tarde|boa noite)[!,.?\s]*$/iu.test(allText.trim()) };
+      firstOpening = { name: profileName, greetingOnly: /^(?:oi+|ol[aá]|opa|bom dia|boa tarde|boa noite)[!,.?\s]*$/iu.test(allText.trim()) };
     }
     // Keep a bounded transcript of original text. Media descriptions and voice
     // transcripts are available to the live Typebot session only.
@@ -927,9 +942,6 @@ async function processConversation(key, items, active) {
     const required = useDirectAI || channel === 'instagram' || env.TYPEBOT_REQUIRE_CONTROL === 'true';
     const parsed = typebotControls(bubbles, required);
     const { control } = parsed;
-    if (useOpenAIDirect && ['support', 'personal'].includes(control?.category)) {
-      showAIDisclosure = !history.some(turn => turn.reply?.includes(aiDisclosure));
-    }
     const reason = (geminiV32 && control?.action === 'reply' && parsed.reason === 'typebot_silence_recovered'
       ? undefined : parsed.reason) || (control?.action === 'pause' ? 'typebot_pause_recovered' : undefined);
     let messages = parsed.messages;

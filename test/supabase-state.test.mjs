@@ -928,7 +928,7 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   await post('openai-after-switch', '[TESTE IA] Como está o pedido de almoço?');
   t.mock.timers.tick(20001);
   await eventually(() => sends.length === beforeOpenAI + 1);
-  assert.match(sends.at(-1), /Sou o assistente de IA do Felipe/);
+  assert.match(sends.at(-1), /^Aqui é o atendimento automatizado do Felipe\./);
   assert.equal(calls.at(-1).pendencias.length, 2);
   assert.ok(calls.at(-1).historico.some(turn => turn.cliente?.includes('lanche')));
   await post('openai-instagram', '[TESTE IA] Como está o pedido de almoço?', 'instagram');
@@ -951,7 +951,7 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   await post('openai-next', '[TESTE IA] Entendi. E amanhã?');
   t.mock.timers.tick(20001);
   await eventually(() => sends.length === beforeOpenAI + 3);
-  assert.doesNotMatch(sends.at(-1), /Sou o assistente de IA do Felipe/);
+  assert.doesNotMatch(sends.at(-1), /Sou o assistente de IA do Felipe|atendimento automatizado/);
   const beforeMediaCalls = calls.length;
   for (const [i, type] of ['audio', 'image', 'video'].entries()) {
     await post('openai-media-' + type, '', 'whatsapp', type);
@@ -996,6 +996,20 @@ test('Gemini usa apenas fixtures e memória Supabase isolada, sem fallback para 
   assert.equal(sends.at(-1), '(21) 97061-7018');
   await stop();
   delete process.env.OPENAI_SELECTIVE_MEDIA;
+  t.mock.timers.tick(24 * 60 * 60 * 1000);
+  process.env.WHATSAPP_TEST_FIRST_NAME = 'Marina';
+  await boot();
+  output = { decision: { category: 'lead', action: 'reply' },
+    publicReply: 'Oi! Me conta, você tá buscando emagrecer, ganhar massa ou tem outro objetivo?',
+    demandPlan: { confirmed: false, askConfirmation: false, changes: [] } };
+  const beforeDailyReturn = sends.length;
+  await post('openai-next-day-return', '[TESTE IA] Quero saber como funciona a consulta.');
+  t.mock.timers.tick(20001);
+  await eventually(() => sends.length === beforeDailyReturn + 1);
+  assert.equal(sends.at(-1), greetingFor(Date.now()).phrase +
+    ', Marina! Tudo bem?\n\nMe conta, você tá buscando emagrecer, ganhar massa ou tem outro objetivo?');
+  await stop();
+  delete process.env.WHATSAPP_TEST_FIRST_NAME;
   if (process.env.FELIPE_OPENAI_KEY && process.env.FELIPE_OPENAI_PROMPT) {
     openAILive = true;
     Object.assign(process.env, { OPENAI_RELAY_API_KEY: process.env.FELIPE_OPENAI_KEY, OPENAI_SELECTIVE_MEDIA: 'true' });

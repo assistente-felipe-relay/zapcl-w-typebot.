@@ -285,6 +285,10 @@ export class SupabaseState {
     return !!this.state.contacts.get(this.contactRef(conversation))?.greetedOn;
   }
 
+  hasDisclosedAutomation(conversation) {
+    return this.state.contacts.get(this.contactRef(conversation))?.automationDisclosed === true;
+  }
+
   reserveGreeting(conversation, day) {
     return this.change(state => {
       const ref = this.contactRef(conversation);
@@ -325,7 +329,15 @@ export class SupabaseState {
   }
   consume(...args) { return this.change(state => state.consume(...args)); }
   confirmModel(...args) { return this.change(state => state.confirmModel(...args)); }
-  recordReply(...args) { return this.change(state => state.recordReply(...args)); }
+  recordReply(key, correlation, text, disclosedContact) {
+    return this.change(state => {
+      state.recordReply(key, correlation, text);
+      if (!disclosedContact) return;
+      const ref = this.contactRef(disclosedContact);
+      const contact = state.contacts.get(ref);
+      if (contact) state.contacts.set(ref, { ...contact, automationDisclosed: true });
+    });
+  }
   demands(conversation) {
     const contact = this.state.contacts.get(this.contactRef(conversation));
     if (contact && (retainsOpen(contact) || contact.demands?.updatedAt + contactRetention > Date.now())) return contact.demands;

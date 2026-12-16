@@ -9,6 +9,7 @@ const maxRetryWaitMs = 3000;
 const categories = ['lead', 'scheduling', 'followup', 'support', 'finance', 'personal'];
 export const openAIModel = 'gpt-5.4-mini-2026-03-17';
 export const aiDisclosure = 'Sou o assistente de IA do Felipe.';
+export const automatedDisclosure = 'Aqui é o atendimento automatizado do Felipe.';
 const demandSchema = {
   type: 'OBJECT', required: ['changes', 'askConfirmation', 'confirmed'],
   properties: {
@@ -178,11 +179,11 @@ export function naturalDemand(text) {
   return body.replace(/^\p{L}/u, letter => letter.toUpperCase());
 }
 
-export function humanizedOpening(reply, name) {
+export function humanizedOpening(reply, name, askName = true) {
   const body = reply.trim().replace(/^(?:oi+|ol[áa]|opa)[!,.:]\s*/iu, '')
     .replace(/^(?:tudo bem(?: (?:com voc[eê]|contigo))?|como (?:voc[eê] (?:est[aá]|t[áa])|vai)(?: hoje)?)\?\s*/iu, '')
     .replace(/^como posso (?:te )?chamar\?\s*/iu, '');
-  return ['Tudo bem?', name ? '' : 'Como posso te chamar?', body].filter(Boolean).join(' ');
+  return ['Tudo bem?', name || !askName ? '' : 'Como posso te chamar?', body].filter(Boolean).join(' ');
 }
 
 export const nexusNumber = '(21) 97061-7018';
