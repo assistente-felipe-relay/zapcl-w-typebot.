@@ -647,7 +647,7 @@ async function processConversation(key, items, active) {
       const greeting = greetingName ? phrase + ', ' + greetingName : phrase;
       if (reserved && greetingName) localGreeting = greeting;
       const openingBody = geminiV32 && (firstOpening || (useOpenAIDirect && reserved))
-        ? humanizedOpening(body, greetingName, !!firstOpening) : body;
+        ? humanizedOpening(body, greetingName, useOpenAIDirect && firstOpening ? 'model' : !!firstOpening) : body;
       publicText = reserved || (geminiV32 && firstOpening) ? greeting + '!' + (openingBody ? '\n\n' + openingBody : '') :
         body || 'Como posso ajudar?';
       if (useOpenAIDirect && reserved) {
@@ -772,7 +772,7 @@ async function processConversation(key, items, active) {
     if (firstOpening?.greetingOnly) {
       stage = 'send';
       const greeting = firstOpening.name ? 'Tudo bem? Como posso te ajudar?' :
-        'Tudo bem? Como posso te chamar? Me conta como posso te ajudar.';
+        useOpenAIDirect ? 'Tudo bem? Como posso te chamar?' : 'Tudo bem? Como posso te chamar? Me conta como posso te ajudar.';
       const failure = await sendPublic([greeting]);
       return finish(failure || 'reply_sent', { detail: 'first_contact_greeting', sent });
     }

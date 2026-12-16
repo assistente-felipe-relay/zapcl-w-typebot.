@@ -101,7 +101,13 @@ test('OpenAI recebe orientação comercial contextual sem substituir o prompt me
   assert.ok(request.instructions.startsWith(input.prompt));
   assert.match(request.instructions, /objetivo ainda for desconhecido/);
   assert.match(request.instructions, /Responda perguntas específicas diretamente/);
-  assert.match(request.instructions, /Só avance para modalidade ou agenda quando a pergunta ou o interesse concreto justificar/);
+  assert.match(request.instructions, /uma pergunta relevante por vez/);
+  assert.match(request.instructions, /faça essa pergunta brevemente e espere a resposta/);
+  assert.equal(humanizedOpening('Como posso te chamar?', '', 'model'), 'Tudo bem? Como posso te chamar?');
+  assert.equal(humanizedOpening('O acompanhamento inclui atendimento online.', '', 'model'),
+    'Tudo bem? O acompanhamento inclui atendimento online.');
+
+  assert.match(request.instructions, /Só avance para modalidade, horários ou agenda quando a pergunta ou o interesse concreto justificar/);
 });
 
 test('ofertas de fornecedores são filtradas sem bloquear o fluxo comercial ou suporte', () => {
