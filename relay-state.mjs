@@ -114,12 +114,12 @@ export class RelayState {
 
   // Commit before requesting Typebot. After a crash, a request with an unknown
   // outcome is never replayed automatically.
-  consume(ids, historyKey, text, correlation) {
+  consume(ids, historyKey, text, correlation, retainPending = false) {
     const changes = ids.map(id => [id, this.events.get(id)]).filter(([, row]) => row?.event);
     if (!changes.length) return;
     const previous = this.histories.get(historyKey);
-    for (const [id, row] of changes) this.events.set(id, { expires: row.expires });
-    if (text) {
+    if (!retainPending) for (const [id, row] of changes) this.events.set(id, { expires: row.expires });
+    if (text && !previous?.some(turn => turn.correlation === correlation)) {
       const recent = this.history(historyKey).slice(-5);
       this.histories.set(historyKey, [...recent, { at: Date.now(), text: text.slice(0, 800), correlation }]);
     }

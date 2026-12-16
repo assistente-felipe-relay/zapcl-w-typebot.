@@ -93,6 +93,17 @@ test('OpenAI direto encerra recusa ou limite sem expor conteúdo nem repetir a c
   assert.equal(String(calls[0].url), 'https://api.openai.com/v1/responses');
 });
 
+test('OpenAI recebe orientação comercial contextual sem substituir o prompt mestre', async t => {
+  const calls = queue(t, [fail(429)]);
+  await assert.rejects(geminiReply({ ...input, provider: 'openai-direct',
+    text: 'Como funciona o acompanhamento?' }), /openai_http_429/);
+  const request = JSON.parse(calls[0].options.body);
+  assert.ok(request.instructions.startsWith(input.prompt));
+  assert.match(request.instructions, /objetivo ainda for desconhecido/);
+  assert.match(request.instructions, /Responda perguntas específicas diretamente/);
+  assert.match(request.instructions, /Só avance para modalidade ou agenda quando a pergunta ou o interesse concreto justificar/);
+});
+
 test('ofertas de fornecedores são filtradas sem bloquear o fluxo comercial ou suporte', () => {
   for (const text of [
     'Somos uma agência. Oferecemos tráfego pago para sua empresa.',

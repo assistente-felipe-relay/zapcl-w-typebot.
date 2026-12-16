@@ -544,6 +544,11 @@ export async function geminiReply({ apiKey, prompt, channel, history, text, mode
         'needsDetails indica informação faltante. askConfirmation solicita exibição do resumo por este backend quando todos os itens têm detalhes suficientes. ' +
         'confirmed só vale se a mensagem atual for aceite explícito de uma pergunta-resumo já entregue. Apenas Felipe pode resolver pendências. ' +
         'Não diga no publicReply que salvou ou notificou. Não inclua listas de resumo no publicReply: o backend monta a lista após confirmar a escrita.' }] : []),
+      ...(provider === 'openai-direct' ? [{ text: 'Na conversa comercial, use o histórico para personalizar e avance um passo por vez. ' +
+        'Quando a pessoa perguntar de forma aberta como funciona o acompanhamento e o objetivo ainda for desconhecido, ' +
+        'comece com uma pergunta curta e natural sobre o que ela quer alcançar. Se já houver objetivo, explore uma dificuldade pertinente ' +
+        'ou explique o benefício ligado ao caso. Responda perguntas específicas diretamente, respeitando as regras de divulgação do prompt mestre. ' +
+        'Evite explicações gerais e listas de modalidades na abertura. Só avance para modalidade ou agenda quando a pergunta ou o interesse concreto justificar.' }] : []),
       ...(opening ? [{ text: 'O relay já cuida da abertura. A mensagem atual não é um cumprimento isolado. ' +
         'Responda agora o pedido concreto. Não devolva uma abertura genérica nem pergunte como pode ajudar.' }] : []),
       ...(references ? [{ text: 'Regra técnica de referência: use NOVO para criar nova pendência, mesmo se já houver outras abertas. ' +

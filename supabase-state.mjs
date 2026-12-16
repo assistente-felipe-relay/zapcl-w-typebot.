@@ -149,7 +149,9 @@ export class SupabaseState {
     }
     this.owner = undefined;
     this.log('supabase_relay_unavailable', {
-      reason: /^supabase_http_\d{3}$/.test(error?.message) ? error.message : 'lease_or_transport',
+      reason: /^(?:supabase_http_\d{3}|writer_lease_lost|local_lease_expired)$/.test(error?.message) ? error.message :
+        error?.name === 'TimeoutError' ? 'supabase_timeout' :
+        error?.name === 'TypeError' ? 'supabase_transport' : 'supabase_unexpected',
     });
   }
 

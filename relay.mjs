@@ -595,6 +595,7 @@ async function processConversation(key, items, active) {
     return finish('provider_unconfigured');
   }
 
+  const retainPending = supabaseEnabled && useDirectAI && items.every(item => !item.data.media?.length);
   let stage = 'media';
   let operation;
   let planReason;
@@ -667,6 +668,11 @@ async function processConversation(key, items, active) {
       if (reservedDay) await relayState.cancelGreeting(key, reservedDay);
       return 'human_active';
     }
+    if (retainPending) {
+      // Once an external send is attempted, replay is unsafe without a provider receipt.
+      await relayState.consume(items.map(eventId));
+      if (blocked() || stale()) return blocked() || 'superseded';
+    }
     const result = channel === 'instagram'
       ? await sendInstagram(to, text)
       : await sendText(from, to, text, context.correlation + '/0');
@@ -706,7 +712,7 @@ async function processConversation(key, items, active) {
       active.requeued = true;
       return finish('merged_with_newer_batch');
     }
-    const history = relayState.history(sessionKey);
+    const history = relayState.history(sessionKey).filter(turn => turn.correlation !== context.correlation);
     showAIDisclosure = useOpenAIDirect && !relayState.hasDisclosedAutomation(key) &&
       !history.some(turn => turn.reply?.includes(aiDisclosure) || turn.reply?.includes(automatedDisclosure));
     const testName = channel === 'whatsapp' && useOpenAIDirect && !ALLOW_ALL && equalPhone(TEST_PHONE, to)
@@ -756,7 +762,7 @@ async function processConversation(key, items, active) {
     const historyText = useDirectAI ? [written, ...media].filter(Boolean).join('\n') :
       items.map(item => normalizeText(item.data.text?.body)).filter(Boolean).join('\n');
     stage = 'storage';
-    await relayState.consume(items.map(eventId), sessionKey, historyText, context.correlation);
+    await relayState.consume(items.map(eventId), sessionKey, historyText, context.correlation, retainPending);
     if (blocked()) return finish(blocked());
     if (selectiveMedia && media.length && !allText.trim() && !mediaContext) return finish('irrelevant_media');
     socialTurn = !media.length && (geminiSocialSilence(allText) ||

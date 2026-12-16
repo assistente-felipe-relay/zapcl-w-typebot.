@@ -269,6 +269,46 @@ test('um commit com ACK perdido é recuperado e não reaplicado', async t => {
   await replacement.close();
 });
 
+test('falha na conciliação de custo preserva lote e histórico até a tentativa de envio', async t => {
+  const { rpc, expireWriter } = await database(t);
+  let loseSettlementAck = false;
+  useFetch(t, async (target, options) => {
+    const result = await rpc(target, options);
+    if (target.endsWith('_write') && loseSettlementAck) {
+      loseSettlementAck = false;
+      throw new TypeError('timeout simulado na conciliação');
+    }
+    return result;
+  });
+  const original = state();
+  await original.maintain();
+  const due = Date.now();
+  const event = { channel: 'instagram', data: { text: 'Como funciona o acompanhamento?' } };
+  await original.accept('dm', event, due);
+  await original.consume(['dm'], 'history', event.data.text, 'batch', true);
+  const reservation = await original.reserveGeneration('ig-contact', 1000);
+  loseSettlementAck = true;
+  await assert.rejects(original.settleGeneration(reservation, 500), /relay_state_write_failed/);
+  assert.equal(original.healthy, false);
+
+  await expireWriter();
+  const recovered = state();
+  await recovered.maintain();
+  assert.deepEqual(recovered.events.get('dm').event, event);
+  assert.equal(recovered.events.get('dm').due, due);
+  await recovered.consume(['dm'], 'history', event.data.text, 'batch', true);
+  assert.equal(recovered.history('history').length, 1);
+  await recovered.consume(['dm']);
+  await recovered.close();
+
+  const restarted = state();
+  await restarted.maintain();
+  assert.equal(restarted.events.get('dm').event, undefined);
+  assert.equal(await restarted.accept('dm', event, due), false);
+  assert.equal(restarted.history('history').length, 1);
+  await restarted.close();
+});
+
 async function eventually(check) {
   for (let tries = 0; tries < 500; tries++) {
     const result = await check();
