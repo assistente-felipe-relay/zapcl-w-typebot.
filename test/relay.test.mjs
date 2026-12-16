@@ -40,7 +40,7 @@ test('webhooks simulados preservam WhatsApp e isolam sessões, mídia, duplicata
     PORT: '0', DEBOUNCE_MS: '5000', SEND_DELAY_MS: '0', TEST_PHONE: user,
     META_ACCESS_TOKEN: 'fake-wa', META_APP_SECRET: secret, META_VERIFY_TOKEN: 'verification',
     META_PHONE_NUMBER_ID: account, INSTAGRAM_ACCOUNT_ID: '500', INSTAGRAM_ACCESS_TOKEN: 'fake-ig',
-    INSTAGRAM_TEST_USERS: user + ',3333', OPENAI_API_KEY: 'fake-openai', CONVERSATION_ADMIN_TOKEN: admin,
+    INSTAGRAM_UNIFIED_LOGIN: 'true', INSTAGRAM_TEST_USERS: user + ',3333', OPENAI_API_KEY: 'fake-openai', CONVERSATION_ADMIN_TOKEN: admin,
     HANDOFF_ENABLED: 'true', HANDOFF_SECRET: 'fake-handoff', WHATSAPP_FROM: '5521999000000',
     HANDOFF_TEST_TO: '5521999000002', NOTIFICATION_DRY_RUN: 'true',
   });
@@ -56,6 +56,7 @@ test('webhooks simulados preservam WhatsApp e isolam sessões, mídia, duplicata
     const href = String(url);
     const body = typeof options?.body === 'string' ? JSON.parse(options.body) : undefined;
     calls.push({ href, body });
+    const instagramGraph = new URL(href).hostname === "graph.facebook.com" && options?.headers?.Authorization === "Bearer fake-ig";
     if (href.includes('graph.facebook.com') && href.endsWith('/media-1')) {
       return Response.json({ url: 'https://lookaside.fbsbx.com/file', mime_type: 'audio/mpeg' });
     }
@@ -68,11 +69,11 @@ test('webhooks simulados preservam WhatsApp e isolam sessões, mídia, duplicata
     if (href.endsWith('/v1/responses')) return Response.json({
       output: [{ content: [{ type: 'output_text', text: 'Print de treino com dois exercícios.' }] }],
     });
-    if (href.includes('graph.instagram.com') && href.endsWith('?fields=username')) {
+    if (instagramGraph && href.endsWith('?fields=username')) {
       return Response.json({ username: href.includes('/7777?') ? 'nutridayane.silva' : 'outro.perfil' });
     }
-    if (href.includes('graph.instagram.com') && href.includes('?fields=')) return Response.json({ name: 'Teste', username: 'tester' });
-    if (href.includes('graph.instagram.com')) return Response.json({ message_id: 'ig-bot-1' });
+    if (instagramGraph && href.includes('?fields=')) return Response.json({ name: 'Teste', username: 'tester' });
+    if (instagramGraph) return Response.json({ message_id: 'ig-bot-1' });
     if (href.includes('graph.facebook.com')) return Response.json({ messages: [{ id: 'wa-bot-1' }] });
     if (href.includes('/startChat') || href.includes('/continueChat')) {
       const instagram = body.prefilledVariables?.channel === 'instagram' || href.includes('session-ig');
@@ -165,7 +166,7 @@ test('webhooks simulados preservam WhatsApp e isolam sessões, mídia, duplicata
   assert.match(story.body.message.text, /Resposta a story[\s\S]*Print de treino/);
   assert.equal(story.body.prefilledVariables.phone, '');
   assert.equal(story.body.prefilledVariables.username, 'tester');
-  await waitFor(() => calls.find(call => call.href.includes('graph.instagram.com') && call.body?.message?.text === 'Resposta de teste\n\nDetalhe do story'));
+  await waitFor(() => calls.find(call => new URL(call.href).hostname === 'graph.facebook.com' && new URL(call.href).pathname.endsWith('/500/messages') && call.body?.message?.text === 'Resposta de teste\n\nDetalhe do story'));
   await post('/webhook/instagram', ig([igMessage('ig-bot-1', 'Resposta de teste', '500', user, { is_echo: true })]));
   await post('/webhook/instagram', ig([igMessage('after-echo', 'Outra dúvida')]));
   await waitFor(() => calls.find(call => call.href.includes('/sessions/session-ig/continueChat')));
@@ -193,7 +194,7 @@ test('webhooks simulados preservam WhatsApp e isolam sessões, mídia, duplicata
   const old = igMessage('expired', 'Janela expirada', '3333');
   old.timestamp -= 86401000;
   await post('/webhook/instagram', ig([old]));
-  await waitFor(() => calls.find(call => call.href.includes('graph.instagram.com') &&
+  await waitFor(() => calls.find(call => new URL(call.href).hostname === 'graph.facebook.com' && new URL(call.href).pathname.endsWith('/500/messages') &&
     call.body?.message?.text === 'Resposta de encaminhamento'));
   assert.equal(calls.some(call => call.body?.to === '5521999000002'), false);
   assert.deepEqual(JSON.parse(await readFile(pauseFile, 'utf8')), []);

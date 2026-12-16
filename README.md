@@ -25,7 +25,8 @@ Para homologar, troque somente o domínio pela URL do serviço de testes. O endp
 | Nome exato | Valor ou comportamento |
 |---|---|
 | `INSTAGRAM_ACCOUNT_ID` | `17841401443335371`, já informado como cadastrado |
-| `INSTAGRAM_ACCESS_TOKEN` | Token de Instagram Login do perfil, já informado como cadastrado |
+| `INSTAGRAM_ACCESS_TOKEN` | Token Meta autorizado para o perfil profissional |
+| `INSTAGRAM_UNIFIED_LOGIN` | `true` para token do Unified Login em `graph.facebook.com`. O padrão usa Instagram Login em `graph.instagram.com` |
 | `INSTAGRAM_GRAPH_VERSION` | Opcional, herda `META_GRAPH_VERSION` |
 | `INSTAGRAM_VERIFY_TOKEN` | Texto secreto escolhido para validar o callback, herda `META_VERIFY_TOKEN` |
 | `INSTAGRAM_APP_SECRET` | App Secret que assina o callback do Instagram, herda `META_APP_SECRET` quando a assinatura usa o mesmo segredo |

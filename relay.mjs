@@ -33,7 +33,8 @@ const META_GRAPH_VERSION = env.META_GRAPH_VERSION || 'v23.0';
 
 const IG_ID = env.INSTAGRAM_ACCOUNT_ID || '';
 const IG_TOKEN = env.INSTAGRAM_ACCESS_TOKEN || '';
-const IG_GRAPH = 'https://graph.instagram.com/' + (env.INSTAGRAM_GRAPH_VERSION || META_GRAPH_VERSION);
+const IG_GRAPH_HOST = env.INSTAGRAM_UNIFIED_LOGIN === 'true' ? 'graph.facebook.com' : 'graph.instagram.com';
+const IG_GRAPH = 'https://' + IG_GRAPH_HOST + '/' + (env.INSTAGRAM_GRAPH_VERSION || META_GRAPH_VERSION);
 const WA_GRAPH = 'https://graph.facebook.com/' + META_GRAPH_VERSION;
 const IG_TEST_USERS = new Set((env.INSTAGRAM_TEST_USERS || '').split(',').map(x => x.trim()).filter(Boolean));
 const IG_ALLOW_ALL = env.INSTAGRAM_ALLOW_ALL_CONTACTS === 'true';
